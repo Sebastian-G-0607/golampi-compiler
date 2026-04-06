@@ -87,81 +87,47 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
 
     public function visitString(StringContext $ctx): void
     {
+        $text = $ctx->STRING()->getText();
+        
+        $value = trim($text, '"');
+
+        $this->g->Comment("String literal: {$value}");
+        $stringObject = $this->g->stringObject();
+        $this->g->pushConstant($stringObject, $value);
         return;
     }
 
     public function visitRune(RuneContext $ctx): void
     {
+        $value = $ctx->RUNE()->getText();
+        $this->g->Comment("Rune literal: {$value}");
+
+        // conversión de caracter a su valor entero ascii
+        $value = ord(trim($value, "'"));
+        
+        $runeObject = $this->g->runeObject();
+        $this->g->pushConstant($runeObject, $value);
         return;
     }
 
     public function visitBool(BoolContext $ctx): void
     {
+        $value = $ctx->BOOL()->getText() === 'true';
+        $this->g->Comment("Boolean literal: " . ($value ? 'true' : 'false'));
+        
+        $boolObject = $this->g->boolObject();
+        $this->g->pushConstant($boolObject, $value);
         return;
     }
 
     public function visitFloat(FloatContext $ctx): void
     {
-        return;
-    }
+        $value = $ctx->FLOAT()->getText();
 
-    public function visitAddSub(AddSubContext $context): void
-    {
-        // left operand
-        $this->visit($context->expr(0));
-        // right operand
-        $this->visit($context->expr(1));
+        $this->g->Comment("Float literal: {$value}");
+        $floatObject = $this->g->floatObject();
 
-        // pop operands from stack
-        $this->g->popObject(Register::X1); // right operand
-        $this->g->popObject(Register::X0); // left operand
-
-        // operation
-        $op = $context->op->getText();
-        if ($op === '+') {
-            $this->g->comment("Perform addition");
-            $this->g->add(Register::X0, Register::X0, Register::X1);
-        } else {
-            $this->g->comment("Perform subtraction");
-            $this->g->sub(Register::X0, Register::X0, Register::X1);
-        }
-
-        // push result back to stack
-        $this->g->push(Register::X0);
-        $intObject = $this->g->intObject();
-        $this->g->pushObject($this->g->cloneObject($intObject));
-
-        return;
-    }
-
-    public function visitMulDivMod(MulDivModContext $context): void
-    {
-                // left operand
-        $this->visit($context->expr(0));
-        // right operand
-        $this->visit($context->expr(1));
-
-        // pop operands from stack
-        $right = $this->g->popObject(Register::X1); // right operand
-        $left = $this->g->popObject(Register::X0); // left operand
-
-        // operation
-        $op = $context->op->getText();
-        if ($op === '*') {
-            $this->g->comment("Perform multiplication");
-            $this->g->mul(Register::X0, Register::X0, Register::X1);
-        } else if ($op === '/') {
-            $this->g->comment("Perform division");
-            $this->g->div(Register::X0, Register::X0, Register::X1);
-        } else {
-            $this->g->comment("Perform modulus");
-            // $this->g->mod(Register::X0, Register::X0, Register::X1);
-        }
-
-        // push result back to stack
-        $this->g->push(Register::X0);
-        $this->g->pushObject($this->g->cloneObject($left));
-
+        $this->g->pushConstant($floatObject, floatval($value));
         return;
     }
 
@@ -175,12 +141,40 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
     public function visitPrintlnStmt(PrintlnStmtContext $ctx): void
     {
         // Evaluar argumentos
-        $this->visit($ctx->argList(0));
+        // $this->visit($ctx->argList(0));
 
-        $var = $this->g->popObject(Register::X0);
+        // $var = $this->g->popObject(Register::X0);
 
-        $this->g->printInteger(Register::X0);
+        // $this->g->printInteger(Register::X0);
 
+        // $args = $ctx->argList();
+        foreach ($ctx->argList()->arg() as $arg) {
+            $this->visit($arg);
+            
+            $this->g->Comment("Print argument: " . ($var->id ?? 'literal') . " of type " . $var->type);
+            
+            $var = $this->g->popObject(Register::X0);
+
+            // comprobacion de tipos
+            if ($var->type === StackObject::TYPE_INT) {
+                $this->g->printInteger(Register::X0);
+            } else if ($var->type === StackObject::TYPE_STRING) {
+                $this->g->printString(Register::X0);
+            } else if ($var->type === StackObject::TYPE_FLOAT) {
+                $this->g->printFloat();
+            } else if ($var->type === StackObject::TYPE_BOOL) {
+                $this->g->printBool(Register::X0);
+            } else if ($var->type === StackObject::TYPE_RUNE) {
+                $this->g->printInteger(Register::X0);
+            } else {
+                // para otros tipos, imprimir su representación entera (por ejemplo, la dirección en memoria)
+                $this->g->printInteger(Register::X0);
+            }
+            $this->g->whiteSpace();
+        }
+
+        $this->g->NewLine();
+        $this->g->endInstruction();
         return;
     }
 
@@ -191,6 +185,7 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
 
         $this->visit($context->expr(0));
         $this->g->tagObject($varName);      // nombrar el ultimo elemento de la pila
+        $this->g->endInstruction();
         return;
     }
 
@@ -218,7 +213,7 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
             $this->g->push(Register::X0);
             $this->g->pushObject($this->g->cloneObject($lastValue));
         }
-        
+        $this->g->endInstruction();        
         return;
     }
 
@@ -235,8 +230,571 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
 
         // push del valor al stack
         $this->g->push(Register::X0);
-        $this->g->pushObject($this->g->cloneObject($varObject));
+        
+        $newObject = $this->g->cloneObject($varObject);
+        $newObject->id = null;
+        
+        $this->g->pushObject($newObject);
+        $this->g->endInstruction();
+        return;
+    }
 
+    public function visitBlockStmt(BlockStmtContext $ctx): void
+    {
+        // generar un nuevo entorno
+        $this->g->newScope();
+
+        foreach ($ctx->inst() as $inst) {
+            $this->visit($inst);
+        }
+
+        // salir del entorno
+        $bytesToRemove = $this->g->endScope();
+        
+        if ($bytesToRemove > 0) {
+            $this->g->mov(Register::X0, $bytesToRemove);
+            $this->g->add(Register::SP, Register::SP, Register::X0); // limpiar stack al salir del scope
+        }
+        $this->g->endInstruction();
+        return;
+    }
+
+    public function visitValArg(ValArgContext $context): void
+    {
+        $this->visit($context->expr());
+        return;
+    }
+
+    public function visitParens(ParensContext $context): void
+    {
+        $this->visit($context->expr());
+        return;
+    }
+
+    public function visitAddSub(AddSubContext $context): void
+    {
+        // left operand
+        $this->visit($context->expr(0));
+        // right operand
+        $this->visit($context->expr(1));
+
+        // pop operands from stack
+        $rightType = $this->g->topObject()->type;   // tipo del operando derecho
+        $right = $this->g->popObject($rightType === StackObject::TYPE_FLOAT ? Register::S1 : Register::X1); // right operand
+
+        $leftType = $this->g->topObject()->type;    // tipo del operando izquierdo
+        $left = $this->g->popObject($leftType === StackObject::TYPE_FLOAT ? Register::S0 : Register::X0);  // left operand
+
+        // operation
+        $op = $context->op->getText();
+        if ($op === '+') {
+            // int + int → int
+            if ($left->type === StackObject::TYPE_INT && $right->type === StackObject::TYPE_INT) {
+                $this->g->comment("Perform integer addition");
+                $this->g->add(Register::X0, Register::X0, Register::X1);
+                
+                // push del resultado al stack
+                $this->g->push(Register::X0);
+                $intObject = $this->g->intObject();
+                $this->g->pushObject($intObject);
+                return;
+            }
+            // float + float → float
+            else if ($left->type === StackObject::TYPE_FLOAT && $right->type === StackObject::TYPE_FLOAT) {
+                $this->g->comment("Perform float addition");
+                $this->g->fadd(Register::S0, Register::S0, Register::S1);
+
+                // push del resultado al stack
+                $this->g->push(Register::S0);
+                $floatObject = $this->g->floatObject();
+                $this->g->pushObject($floatObject);
+                return;
+            }
+            // int + float → float  (promoción)
+            else if ($left->type === StackObject::TYPE_INT && $right->type === StackObject::TYPE_FLOAT) {
+                $this->g->comment("Promote integer to float and perform addition");
+                $this->g->scvtf(Register::S0, Register::X0);                        // promover operando izquierdo a float
+                $this->g->fadd(Register::S0, Register::S0, Register::S1);
+
+                // push del resultado al stack
+                $this->g->push(Register::S0);
+                $floatObject = $this->g->floatObject();
+                $this->g->pushObject($floatObject);
+                return;
+            }
+            // float + int → float  (promoción)
+            else if ($left->type === StackObject::TYPE_FLOAT && $right->type === StackObject::TYPE_INT) {
+                $this->g->comment("Promote integer to float and perform addition");
+                $this->g->scvtf(Register::S1, Register::X1);                        // promover operando derecho a float
+                $this->g->fadd(Register::S0, Register::S0, Register::S1);
+
+                // push del resultado al stack
+                $this->g->push(Register::S0);
+                $floatObject = $this->g->floatObject();
+                $this->g->pushObject($floatObject);
+                return;
+            }
+            // string + string → string  (concatenación)
+            else if ($left->type === StackObject::TYPE_STRING && $right->type === StackObject::TYPE_STRING) {
+                $this->g->comment("Perform string concatenation");
+                $this->g->push(Register::HP);
+
+                $this->g->useFunction("concat_string");
+                $this->g->bl("concat_string");
+                // push del resultado al stack
+                $stringObject = $this->g->stringObject();
+                $this->g->pushObject($stringObject);
+                return;
+            }
+            // int + rune → int || rune + int → int
+            else if (($left->type === StackObject::TYPE_INT && $right->type === StackObject::TYPE_RUNE) ||
+                     ($left->type === StackObject::TYPE_RUNE && $right->type === StackObject::TYPE_INT)) {
+                $this->g->comment("Perform addition between int and rune");
+                $this->g->add(Register::X0, Register::X0, Register::X1);
+
+                // push del resultado al stack
+                $this->g->push(Register::X0);
+                $intObject = $this->g->intObject();
+                $this->g->pushObject($intObject);
+                return;
+            }
+            // float ± rune → float
+            else if ($left->type === StackObject::TYPE_FLOAT && $right->type === StackObject::TYPE_RUNE) {
+                $this->g->comment("Promote rune to float and perform addition");
+                $this->g->scvtf(Register::S1, Register::X1);                        // promover operando derecho a float
+                $this->g->fadd(Register::S0, Register::S0, Register::S1);
+
+                // push del resultado al stack
+                $this->g->push(Register::S0);
+                $floatObject = $this->g->floatObject();
+                $this->g->pushObject($floatObject);
+                return;
+            }
+            // rune ± float → float
+            else if ($left->type === StackObject::TYPE_RUNE && $right->type === StackObject::TYPE_FLOAT) {
+                $this->g->comment("Promote rune to float and perform addition");
+                $this->g->scvtf(Register::S0, Register::X0);                        // promover operando izquierdo a float
+                $this->g->fadd(Register::S0, Register::S0, Register::S1);
+
+                // push del resultado al stack
+                $this->g->push(Register::S0);
+                $floatObject = $this->g->floatObject();
+                $this->g->pushObject($floatObject);
+                return;
+            }
+            // rune ± rune → int
+            else if ($left->type === StackObject::TYPE_RUNE && $right->type === StackObject::TYPE_RUNE) {
+                $this->g->comment("Perform addition between runes (result is int)");
+                $this->g->add(Register::X0, Register::X0, Register::X1);
+
+                // push del resultado al stack
+                $this->g->push(Register::X0);
+                $intObject = $this->g->intObject();
+                $this->g->pushObject($intObject);
+                return;
+            }
+            else {
+                $this->g->Comment("Unsupported operand types for addition: " . $left->type . " and " . $right->type);
+                return;
+            }
+        } else {
+            // int - int → int
+            if ($left->type === StackObject::TYPE_INT && $right->type === StackObject::TYPE_INT) {
+                $this->g->comment("Perform integer subtraction");
+                $this->g->sub(Register::X0, Register::X0, Register::X1);
+                
+                // push del resultado al stack
+                $this->g->push(Register::X0);
+                $intObject = $this->g->intObject();
+                $this->g->pushObject($intObject);
+                return;
+            }
+            // float - float → float
+            else if ($left->type === StackObject::TYPE_FLOAT && $right->type === StackObject::TYPE_FLOAT) {
+                $this->g->comment("Perform float subtraction");
+                $this->g->fsub(Register::S0, Register::S0, Register::S1);
+
+                // push del resultado al stack
+                $this->g->push(Register::S0);
+                $floatObject = $this->g->floatObject();
+                $this->g->pushObject($floatObject);
+                return;
+            }
+            // int - float → float  (promoción)
+            else if ($left->type === StackObject::TYPE_INT && $right->type === StackObject::TYPE_FLOAT) {
+                $this->g->comment("Promote integer to float and perform subtraction");
+                $this->g->scvtf(Register::S0, Register::X0);                        // promover operando izquierdo a float
+                $this->g->fsub(Register::S0, Register::S0, Register::S1);
+
+                // push del resultado al stack
+                $this->g->push(Register::S0);
+                $floatObject = $this->g->floatObject();
+                $this->g->pushObject($floatObject);
+                return;
+            }
+            // float - int → float  (promoción)
+            else if ($left->type === StackObject::TYPE_FLOAT && $right->type === StackObject::TYPE_INT) {
+                $this->g->comment("Promote integer to float and perform subtraction");
+                $this->g->scvtf(Register::S1, Register::X1);                        // promover operando derecho a float
+                $this->g->fsub(Register::S0, Register::S0, Register::S1);
+
+                // push del resultado al stack
+                $this->g->push(Register::S0);
+                $floatObject = $this->g->floatObject();
+                $this->g->pushObject($floatObject);
+                return;
+            }
+            // int - rune → int || rune - int → int
+            else if (($left->type === StackObject::TYPE_INT && $right->type === StackObject::TYPE_RUNE) ||
+                     ($left->type === StackObject::TYPE_RUNE && $right->type === StackObject::TYPE_INT)) {
+                $this->g->comment("Perform subtraction between int and rune");
+                $this->g->sub(Register::X0, Register::X0, Register::X1);
+
+                // push del resultado al stack
+                $this->g->push(Register::X0);
+                $intObject = $this->g->intObject();
+                $this->g->pushObject($intObject);
+                return;
+            }             
+            // float - rune → float
+            else if ($left->type === StackObject::TYPE_FLOAT && $right->type === StackObject::TYPE_RUNE) {
+                $this->g->comment("Promote rune to float and perform subtraction");
+                $this->g->scvtf(Register::S1, Register::X1);                        // promover operando derecho a float
+                $this->g->fsub(Register::S0, Register::S0, Register::S1);
+
+                // push del resultado al stack
+                $this->g->push(Register::S0);
+                $floatObject = $this->g->floatObject();
+                $this->g->pushObject($floatObject);
+                return;
+            }
+            // rune - float → float
+            else if ($left->type === StackObject::TYPE_RUNE && $right->type === StackObject::TYPE_FLOAT) {
+                $this->g->comment("Promote rune to float and perform subtraction");
+                $this->g->scvtf(Register::S0, Register::X0);                        // promover operando izquierdo a float
+                $this->g->fsub(Register::S0, Register::S0, Register::S1);
+
+                // push del resultado al stack
+                $this->g->push(Register::S0);
+                $floatObject = $this->g->floatObject();
+                $this->g->pushObject($floatObject);
+                return;
+            }
+            // rune - rune → int
+            else if ($left->type === StackObject::TYPE_RUNE && $right->type === StackObject::TYPE_RUNE) {
+                $this->g->comment("Perform subtraction between runes (result is int)");
+                $this->g->sub(Register::X0, Register::X0, Register::X1);
+
+                // push del resultado al stack
+                $this->g->push(Register::X0);
+                $intObject = $this->g->intObject();
+                $this->g->pushObject($intObject);
+                return;
+            }
+            else {
+                $this->g->Comment("Unsupported operand types for subtraction: " . $left->type . " and " . $right->type);
+                return;
+            }
+        }
+    }
+
+    public function visitMulDivMod(MulDivModContext $context): void
+    {
+        // left operand
+        $this->visit($context->expr(0));
+        // right operand
+        $this->visit($context->expr(1));
+
+        // pop operands from stack
+        $rightType = $this->g->topObject()->type;   // tipo del operando derecho
+        $right = $this->g->popObject($rightType === StackObject::TYPE_FLOAT ? Register::S1 : Register::X1); // right operand
+
+        $leftType = $this->g->topObject()->type;    // tipo del operando izquierdo
+        $left = $this->g->popObject($leftType === StackObject::TYPE_FLOAT ? Register::S0 : Register::X0);  // left operand
+
+        // operation
+        $op = $context->op->getText();
+        if ($op === '*') {
+            // int op int → int
+            if ($left->type === StackObject::TYPE_INT && $right->type === StackObject::TYPE_INT) {
+                $this->g->comment("Perform integer multiplication");
+                $this->g->mul(Register::X0, Register::X0, Register::X1);
+
+                // push del resultado al stack
+                $this->g->push(Register::X0);
+                $intObject = $this->g->intObject();
+                $this->g->pushObject($intObject);
+                return;
+            }
+            // float op float → float
+            else if ($left->type === StackObject::TYPE_FLOAT && $right->type === StackObject::TYPE_FLOAT) {
+                $this->g->comment("Perform float multiplication");
+                $this->g->fmul(Register::S0, Register::S0, Register::S1);
+
+                // push del resultado al stack
+                $this->g->push(Register::S0);
+                $floatObject = $this->g->floatObject();
+                $this->g->pushObject($floatObject);
+                return;
+            }
+            // int op float → float  (promoción)
+            else if ($left->type === StackObject::TYPE_INT && $right->type === StackObject::TYPE_FLOAT) {
+                $this->g->comment("Promote integer to float and perform multiplication");
+                $this->g->scvtf(Register::S0, Register::X0);                        // promover operando izquierdo a float
+                $this->g->fmul(Register::S0, Register::S0, Register::S1);
+
+                // push del resultado al stack
+                $this->g->push(Register::S0);
+                $floatObject = $this->g->floatObject();
+                $this->g->pushObject($floatObject);
+                return;
+            }
+            // float op int → float  (promoción)
+            else if ($left->type === StackObject::TYPE_FLOAT && $right->type === StackObject::TYPE_INT) {
+                $this->g->comment("Promote integer to float and perform multiplication");
+                $this->g->scvtf(Register::S1, Register::X1);                        // promover operando derecho a float
+                $this->g->fmul(Register::S0, Register::S0, Register::S1);
+
+                // push del resultado al stack
+                $this->g->push(Register::S0);
+                $floatObject = $this->g->floatObject();
+                $this->g->pushObject($floatObject);
+                return;
+            }
+            // int op rune → int || rune op int → int
+            else if (($left->type === StackObject::TYPE_INT && $right->type === StackObject::TYPE_RUNE) ||
+                     ($left->type === StackObject::TYPE_RUNE && $right->type === StackObject::TYPE_INT)) {
+                $this->g->comment("Perform multiplication between int and rune");
+                $this->g->mul(Register::X0, Register::X0, Register::X1);
+
+                // push del resultado al stack
+                $this->g->push(Register::X0);
+                $intObject = $this->g->intObject();
+                $this->g->pushObject($intObject);
+                return;
+            }
+            // float op rune → float
+            else if ($left->type === StackObject::TYPE_FLOAT && $right->type === StackObject::TYPE_RUNE) {
+                $this->g->comment("Promote rune to float and perform multiplication");
+                $this->g->scvtf(Register::S1, Register::X1);                        // promover operando derecho a float
+                $this->g->fmul(Register::S0, Register::S0, Register::S1);
+
+                // push del resultado al stack
+                $this->g->push(Register::S0);
+                $floatObject = $this->g->floatObject();
+                $this->g->pushObject($floatObject);
+                return;
+            }
+            // rune op float → float
+            else if ($left->type === StackObject::TYPE_RUNE && $right->type === StackObject::TYPE_FLOAT) {
+                $this->g->comment("Promote rune to float and perform multiplication");
+                $this->g->scvtf(Register::S0, Register::X0);                        // promover operando izquierdo a float
+                $this->g->fmul(Register::S0, Register::S0, Register::S1);
+
+                // push del resultado al stack
+                $this->g->push(Register::S0);
+                $floatObject = $this->g->floatObject();
+                $this->g->pushObject($floatObject);
+                return;
+            }
+            // rune op rune → int
+            else if ($left->type === StackObject::TYPE_RUNE && $right->type === StackObject::TYPE_RUNE) {
+                $this->g->comment("Perform multiplication between runes (result is int)");
+                $this->g->mul(Register::X0, Register::X0, Register::X1);
+
+                // push del resultado al stack
+                $this->g->push(Register::X0);
+                $intObject = $this->g->intObject();
+                $this->g->pushObject($intObject);
+                return;
+            }
+            // string * int → string || int * string → string (repetición)
+            else if (($left->type === StackObject::TYPE_STRING && $right->type === StackObject::TYPE_INT) ||
+                     ($left->type === StackObject::TYPE_INT && $right->type === StackObject::TYPE_STRING)) {
+                $this->g->comment("Perform string repetition");
+                $this->g->push(Register::HP);
+
+                $this->g->useFunction("repeat_string");
+                $this->g->bl("repeat_string");
+                // push del resultado al stack
+                $stringObject = $this->g->stringObject();
+                $this->g->pushObject($stringObject);
+                return;
+            }
+        } else if ($op === '/') {
+            // int op int → int
+            if ($left->type === StackObject::TYPE_INT && $right->type === StackObject::TYPE_INT) {
+                $this->g->comment("Perform integer division");
+                $this->g->sdiv(Register::X0, Register::X0, Register::X1);
+
+                // push del resultado al stack
+                $this->g->push(Register::X0);
+                $intObject = $this->g->intObject();
+                $this->g->pushObject($intObject);
+                return;
+            }
+            // float op float → float
+            else if ($left->type === StackObject::TYPE_FLOAT && $right->type === StackObject::TYPE_FLOAT) {
+                $this->g->comment("Perform float division");
+                $this->g->fdiv(Register::S0, Register::S0, Register::S1);
+
+                // push del resultado al stack
+                $this->g->push(Register::S0);
+                $floatObject = $this->g->floatObject();
+                $this->g->pushObject($floatObject);
+                return;
+            }
+            // int op float → float  (promoción)
+            else if ($left->type === StackObject::TYPE_INT && $right->type === StackObject::TYPE_FLOAT) {
+                $this->g->comment("Promote integer to float and perform division");
+                $this->g->scvtf(Register::S0, Register::X0);                        // promover operando izquierdo a float
+                $this->g->fdiv(Register::S0, Register::S0, Register::S1);
+
+                // push del resultado al stack
+                $this->g->push(Register::S0);
+                $floatObject = $this->g->floatObject();
+                $this->g->pushObject($floatObject);
+                return;
+            }
+            // float op int → float  (promoción)
+            else if ($left->type === StackObject::TYPE_FLOAT && $right->type === StackObject::TYPE_INT) {
+                $this->g->comment("Promote integer to float and perform division");
+                $this->g->scvtf(Register::S1, Register::X1);                        // promover operando derecho a float
+                $this->g->fdiv(Register::S0, Register::S0, Register::S1);
+
+                // push del resultado al stack
+                $this->g->push(Register::S0);
+                $floatObject = $this->g->floatObject();
+                $this->g->pushObject($floatObject);
+                return;
+            }
+            // int op rune → int || rune op int → int
+            else if (($left->type === StackObject::TYPE_INT && $right->type === StackObject::TYPE_RUNE) ||
+                     ($left->type === StackObject::TYPE_RUNE && $right->type === StackObject::TYPE_INT)) {
+                $this->g->comment("Perform division between int and rune");
+                $this->g->sdiv(Register::X0, Register::X0, Register::X1);
+
+                // push del resultado al stack
+                $this->g->push(Register::X0);
+                $intObject = $this->g->intObject();
+                $this->g->pushObject($intObject);
+                return;
+            }
+            // float op rune → float
+            else if ($left->type === StackObject::TYPE_FLOAT && $right->type === StackObject::TYPE_RUNE) {
+                $this->g->comment("Promote rune to float and perform division");
+                $this->g->scvtf(Register::S1, Register::X1);                        // promover operando derecho a float
+                $this->g->fdiv(Register::S0, Register::S0, Register::S1);
+
+                // push del resultado al stack
+                $this->g->push(Register::S0);
+                $floatObject = $this->g->floatObject();
+                $this->g->pushObject($floatObject);
+                return;
+            }
+            // rune op float → float
+            else if ($left->type === StackObject::TYPE_RUNE && $right->type === StackObject::TYPE_FLOAT) {
+                $this->g->comment("Promote rune to float and perform division");
+                $this->g->scvtf(Register::S0, Register::X0);                        // promover operando izquierdo a float
+                $this->g->fdiv(Register::S0, Register::S0, Register::S1);
+
+                // push del resultado al stack
+                $this->g->push(Register::S0);
+                $floatObject = $this->g->floatObject();
+                $this->g->pushObject($floatObject);
+                return;
+            }
+            // rune op rune → int
+            else if ($left->type === StackObject::TYPE_RUNE && $right->type === StackObject::TYPE_RUNE) {
+                $this->g->comment("Perform division between runes (result is int)");
+                $this->g->sdiv(Register::X0, Register::X0, Register::X1);
+
+                // push del resultado al stack
+                $this->g->push(Register::X0);
+                $intObject = $this->g->intObject();
+                $this->g->pushObject($intObject);
+                return;
+            }
+        } else {
+            // int op int → int || rune op int → int || int op rune → int || rune op rune → int
+            $this->g->comment("Perform modulus");
+            $this->g->mod(Register::X0, Register::X0, Register::X1);
+
+            $this->g->push(Register::X0);
+            $intObject = $this->g->intObject();
+            $this->g->pushObject($intObject);
+            return;
+        }
+    }
+
+    public function visitRelational(RelationalContext $context): void
+    {
+        $this->g->Comment("Relational expression");
+        $op = $context->op->getText();
+
+        $this->visit($context->expr(0)); // left operand
+        $this->visit($context->expr(1)); // right operand
+
+        // pop operands from stack
+        $rightType = $this->g->topObject()->type;   // tipo del operando derecho
+        $right = $this->g->popObject($rightType === StackObject::TYPE_FLOAT ? Register::S1 : Register::X1); // right operand
+
+        $leftType = $this->g->topObject()->type;    // tipo del operando izquierdo
+        $left = $this->g->popObject($leftType === StackObject::TYPE_FLOAT ? Register::S0 : Register::X0);  // left operand
+
+        // int op int
+        if ($left->type === StackObject::TYPE_INT && $right->type ) {
+            $this->g->comment("Perform integer comparison");
+            $this->g->cmp(Register::X0, Register::X1);   
+        }
+        // float op float
+        // int op float  (promoción)
+        // float op int  (promoción)
+        // string op string
+        // int op rune
+        // float op rune
+        // rune op int
+        // rune op float
+        // rune op rune
+        $trueLabel = $this->g->getLabel();
+        $endLabel = $this->g->getLabel();
+
+        switch ($op) {
+            case '<':
+                $this->g->bLt($trueLabel);
+                $this->g->endInstruction();
+                break;
+            case '<=':
+                $this->g->bLe($trueLabel);
+                $this->g->endInstruction();
+                break;
+            case '>':
+                $this->g->bGt($trueLabel);
+                $this->g->endInstruction();
+                break;
+            case '>=':
+                $this->g->bGe($trueLabel);
+                $this->g->endInstruction();
+                break;
+        }
+
+        // si no se salta a trueLabel, el resultado es false:
+        $this->g->mov((Register::X0), 0);
+        $this->g->push(Register::X0);
+        $this->g->b($endLabel);
+        $this->g->endInstruction();
+
+        // definicion de trueLabel
+        $this->g->setLabel($trueLabel);
+        $this->g->mov((Register::X0), 1); // resultado para comparación verdadera: true
+        $this->g->push(Register::X0);
+        $this->g->endInstruction();
+
+        // definicion de endLabel, no tiene código específico, solo sirve como punto de salto para finalizar la comparación
+        $this->g->setLabel($endLabel);
+
+        $boolObject = $this->g->boolObject();
+        $this->g->pushObject($boolObject);
         return;
     }
 }

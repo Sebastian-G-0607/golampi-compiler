@@ -11,7 +11,7 @@ class StackObject
     const TYPE_FLOAT = 'Float';
     const TYPE_STRING = 'String';
     const TYPE_BOOL = 'Bool';
-    const TYPE_STRUCT = 'Rune';
+    const TYPE_RUNE = 'Rune';
     const TYPE_ARRAY = 'Array';
 
     public string $type;
@@ -45,7 +45,10 @@ class ArmGenerator
         $this->stdLib = new StandardLibrary();
     }
 
-    /* --- STACK OPERATIONS --- */
+    public function useFunction(string $function): void
+    {
+        $this->stdLib->use($function);
+    }
 
     public function pushObject(StackObject $obj): void
     {
@@ -71,20 +74,23 @@ class ArmGenerator
                 break;
 
             case StackObject::TYPE_FLOAT:
-                $floatBits = unpack('q', pack('d', (float) $value))[1];
+                $floatBits = unpack('V', pack('f', (float) $value))[1];     // representación en 32 bits del float
 
-                $floatParts = [];
-                for ($i = 0; $i < 4; $i++) {
-                    $floatParts[$i] = ($floatBits >> ($i * 16)) & 0xFFFF;
-                }
+                $lo = $floatBits & 0xFFFF;                                  // parte baja de los bits - primeros 16 bits
+                $hi = ($floatBits >> 16) & 0xFFFF;                          // parte alta de los bits - últimos 16 bits
 
-                $this->instructions[] = "MOVZ X0, #{$floatParts[0]}, LSL #0";
-                for ($i = 1; $i < 4; $i++) {
-                    $lsl = $i * 16;
-                    $this->instructions[] = "MOVK X0, #{$floatParts[$i]}, LSL #{$lsl}";
-                }
+                $this->instructions[] = "MOVZ W0, #{$lo}";                  // cargar parte baja de los bits en la parte baja de W0
+                                                                            // MOVZ guarda 16 bits en un registro y rellena con ceros todo lo demás.
 
-                $this->push(Register::X0);
+                $this->instructions[] = "MOVK W0, #{$hi}, LSL #16";         // cargar parte alta de los bits en la parte alta de W0, sin modificar la parte baja
+                                                                            // MOVK guarda 16 bits en un registro en la posición indicada por el shift, sin modificar los bits que ya están en el registro.
+                                                                            // LSL #16 indica que los bits se deben colocar a partir del bit 16
+                                                                            // [ 31 ... 16 | 15 ... 0 ] bits del registro W0
+
+                $this->instructions[] = "FMOV S0, W0";                      // mover los bits de W0 a S0, interpretándolos como un float
+
+                // Guardamos S0 en la pila virtual del compilador.
+                $this->push(Register::S0);
                 break;
 
             case StackObject::TYPE_STRING:
@@ -97,11 +103,17 @@ class ArmGenerator
 
                     $this->comment("Pushing char {$charCode} to heap - ({$char})");
 
-                    $this->mov('w0', $charCode);
-                    $this->strb('w0', Register::HP);
+                    $this->mov(Register::W0, $charCode);
+                    $this->strb(Register::W0, Register::HP);
                     $this->mov(Register::X0, 1);
-                    $this->add(Register::HP, Register::HP, Register::X0);
+                    $this->add(Register::HP, Register::HP, Register::X0);   // sumar 1 byte al heap pointer
+                    $this->stdLib->use("concat_string");
                 }
+                break;
+            
+            case StackObject::TYPE_RUNE:
+                $this->mov(Register::X0, (int) $value);
+                $this->push(Register::X0);
                 break;
 
             case StackObject::TYPE_BOOL:
@@ -143,6 +155,11 @@ class ArmGenerator
         return new StackObject(StackObject::TYPE_STRING, 8, $this->depth);
     }
 
+    public function runeObject(): StackObject
+    {
+        return new StackObject(StackObject::TYPE_RUNE, 8, $this->depth);
+    }
+
     public function boolObject(): StackObject
     {
         return new StackObject(StackObject::TYPE_BOOL, 8, $this->depth);
@@ -181,9 +198,6 @@ class ArmGenerator
         $last->id = $id;
     }
 
-    /**
-     * @return array{0: int, 1: StackObject}
-     */
     public function getObject(string $id): array
     {
         $byteOffset = 0;
@@ -200,7 +214,10 @@ class ArmGenerator
         throw new \Exception("Object {$id} not found in stack");
     }
 
-    /* ---- */
+    public function endInstruction(): void
+    {
+        $this->instructions[] = "";
+    }
 
     public function add(string $rd, string $rs1, string $rs2): void
     {
@@ -217,9 +234,29 @@ class ArmGenerator
         $this->instructions[] = "MUL {$rd}, {$rs1}, {$rs2}";
     }
 
-    public function div(string $rd, string $rs1, string $rs2): void
+    public function sdiv(string $rd, string $rs1, string $rs2): void
     {
-        $this->instructions[] = "DIV {$rd}, {$rs1}, {$rs2}";
+        $this->instructions[] = "SDIV {$rd}, {$rs1}, {$rs2}";
+    }
+
+    public function udiv(string $rd, string $rs1, string $rs2): void
+    {
+        $this->instructions[] = "UDIV {$rd}, {$rs1}, {$rs2}";
+    }
+
+    public function msub(string $rd, string $rn, string $rm, string $ra): void
+    {
+        // rd = ra - rn * rm
+        $this->instructions[] = "MSUB {$rd}, {$rn}, {$rm}, {$ra}";
+    }
+
+    public function mod(string $rd, string $rs1, string $rs2, string $tmp = Register::X2): void
+    {
+        // rd = rs1 % rs2
+        // tmp = rs1 / rs2
+        // rd  = rs1 - tmp * rs2
+        $this->sdiv($tmp, $rs1, $rs2);
+        $this->msub($rd, $tmp, $rs2, $rs1);
     }
 
     public function addi(string $rd, string $rs1, int $imm): void
@@ -242,10 +279,21 @@ class ArmGenerator
         $this->instructions[] = "LDR {$rd}, [{$rs1}, #{$offset}]";
     }
 
-    public function mov(string $rd, int $imm): void
+    public function adr(string $rd, string $label): void
     {
-        $this->instructions[] = "MOV {$rd}, #{$imm}";
+        $this->instructions[] = "ADR {$rd}, {$label}";
     }
+
+    public function mov(string $rd, string|int $value): void
+{
+    if (is_int($value)) {
+        $this->instructions[] = "MOV {$rd}, #{$value}";
+    } else if (is_string($value)) {
+        $this->instructions[] = "MOV {$rd}, {$value}";
+    } else {
+        throw new \Exception("Invalid value type for MOV instruction");
+    }
+}
 
     public function push(string $rs): void
     {
@@ -264,7 +312,7 @@ class ArmGenerator
 
     public function scvtf(string $rd, string $rs): void
     {
-        $this->instructions[] = "SCVTF {$rd}, {$rs}";
+        $this->instructions[] = "SCVTF {$rd}, {$rs}";   // convierte rs a float y lo guarda en rd
     }
 
     public function fmov(string $rd, string $rs): void
@@ -377,25 +425,28 @@ class ArmGenerator
     public function printInteger(string $rs): void
     {
         $this->stdLib->use('print_integer');
-        $this->instructions[] = "MOV X0, {$rs}";
-        $this->instructions[] = "BL print_integer";
-        $this->newLine();
+        $this->mov(Register::X0, $rs);
+        $this->bl("print_integer");
     }
 
     public function printString(string $rs): void
     {
         $this->stdLib->use('print_string');
-        $this->instructions[] = "MOV X0, {$rs}";
-        $this->instructions[] = "BL print_string";
-        $this->newLine();
+        $this->mov(Register::X0, $rs);
+        $this->bl("print_string");
     }
 
     public function printFloat(): void
     {
         $this->stdLib->use('print_integer');
-        $this->stdLib->use('print_double');
-        $this->instructions[] = "BL print_double";
-        $this->newLine();
+        $this->stdLib->use('print_float');
+        $this->bl("print_float");
+    }
+    
+    public function printBool(string $rs): void
+    {
+        $this->stdLib->use('print_bool');
+        $this->bl("print_bool");
     }
 
     public function comment(string $comment): void
@@ -403,10 +454,19 @@ class ArmGenerator
         $this->instructions[] = "// {$comment}";
     }
 
+    public function whiteSpace(): void
+    {
+        $this->mov(Register::X0, 1);
+        $this->adr((Register::X1), 'whitespace');
+        $this->mov(Register::X2, 1);
+        $this->mov(Register::X8, 64);
+        $this->svc();
+    }
+
     public function newLine(): void
     {
         $this->mov(Register::X0, 1);
-        $this->instructions[] = "ADR x1, newline";
+        $this->adr((Register::X1), 'newline');
         $this->mov(Register::X2, 1);
         $this->mov(Register::X8, 64);
         $this->svc();
@@ -418,17 +478,18 @@ class ArmGenerator
         $sb .= ".data\n";
         $sb .= "heap: .space 4096\n";
         $sb .= "newline: .ascii \"\\n\"\n";
+        $sb .= "whitespace: .ascii \" \"\n";
         $sb .= ".text\n";
         $sb .= ".global _start\n";
         $sb .= "_start:\n";
-        $sb .= "    adr x10, heap\n";
+        $sb .= "    adr x10, heap\n\n";
 
         $this->endProgram();
         foreach ($this->instructions as $instruction) {
             $sb .= $instruction . "\n";
         }
 
-        $sb .= "\n\n\n// Standard Library\n";
+        $sb .= "\n// Standard Library\n";
         $sb .= $this->stdLib->getFunctionDefinitions();
 
         return $sb;

@@ -82,3 +82,8 @@ outputs/
 
 # assembly files
 *.s
+*.o
+*.core
+
+# Executable files
+Program

@@ -1,4 +1,4 @@
 aarch64-linux-gnu-as $1.s -o $1.o
 aarch64-linux-gnu-ld $1.o -o $1
 qemu-aarch64 ./$1
-rm $1.o $1
+rm $1.o

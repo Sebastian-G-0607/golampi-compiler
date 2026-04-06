@@ -77,4 +77,73 @@ class Register
     const D29 = 'd29';
     const D30 = 'd30';
     const D31 = 'd31';
+
+    // s registers (float32)
+    const S0 = 's0';
+    const S1 = 's1';
+    const S2 = 's2';
+    const S3 = 's3';
+    const S4 = 's4';
+    const S5 = 's5';
+    const S6 = 's6';
+    const S7 = 's7';
+    const S8 = 's8';
+    const S9 = 's9';
+    const S10 = 's10';
+    const S11 = 's11';
+    const S12 = 's12';
+    const S13 = 's13';
+    const S14 = 's14';
+    const S15 = 's15';
+    const S16 = 's16';
+    const S17 = 's17';
+    const S18 = 's18';
+    const S19 = 's19';
+    const S20 = 's20';
+    const S21 = 's21';
+    const S22 = 's22';
+    const S23 = 's23';
+    const S24 = 's24';
+    const S25 = 's25';
+    const S26 = 's26';
+    const S27 = 's27';
+    const S28 = 's28';
+    const S29 = 's29';
+    const S30 = 's30';
+    const S31 = 's31';
+    
+
+    // 32 bits registers
+    const W0 = 'w0';
+    const W1 = 'w1';
+    const W2 = 'w2';
+    const W3 = 'w3';
+    const W4 = 'w4';
+    const W5 = 'w5';
+    const W6 = 'w6';
+    const W7 = 'w7';
+    const W8 = 'w8';
+    const W9 = 'w9';
+    const W10 = 'w10';
+    const W11 = 'w11';
+    const W12 = 'w12';
+    const W13 = 'w13';
+    const W14 = 'w14';
+    const W15 = 'w15';
+    const W16 = 'w16';
+    const W17 = 'w17';
+    const W18 = 'w18';
+    const W19 = 'w19';
+    const W20 = 'w20';
+    const W21 = 'w21';
+    const W22 = 'w22';
+    const W23 = 'w23';
+    const W24 = 'w24';
+    const W25 = 'w25';
+    const W26 = 'w26';
+    const W27 = 'w27';
+    const W28 = 'w28';
+    const W29 = 'w29';
+    const W30 = 'w30';
+    
 }
