@@ -130,6 +130,31 @@ trait ExpresionesHandler
                         );
                     }
 
+                } else if ($callee instanceof StringValue) {
+                    $index = $this->visit($call->expr());
+
+                    if ($index instanceof IntValue)
+                    {
+                        $str = $callee->value;
+                        if ($index->value < 0 || $index->value >= strlen($str)) {
+                            $token = $call->getStart();
+                            $this->output .= $this->errorRepo->addSemantic(
+                                "String index out of bounds: " . $index->value,
+                                $token->getLine(), $token->getCharPositionInLine() + 1
+                            );
+                            return new NilValue();
+                        }
+                        $char = $str[$index->value];
+                        return new RuneValue($char);
+                    }
+                    else
+                    {
+                        $this->output .= $this->errorRepo->addSemantic(
+                            "String index must be an integer",
+                            $call->getStart()->getLine(), $call->getStart()->getCharPositionInLine() + 1
+                        );
+                        return new NilValue();
+                    }
                 }
                 else {
                     $token = $context->getStart();

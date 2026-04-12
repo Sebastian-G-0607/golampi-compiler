@@ -45,6 +45,11 @@ class ArmGenerator
         $this->stdLib = new StandardLibrary();
     }
 
+    public function currentDepth(): int
+    {
+        return $this->depth;
+    }
+
     public function useFunction(string $function): void
     {
         $this->stdLib->use($function);
@@ -259,6 +264,16 @@ class ArmGenerator
         $this->msub($rd, $tmp, $rs2, $rs1);
     }
 
+    public function and(string $rd, string $rs1, string $rs2): void
+    {
+        $this->instructions[] = "AND {$rd}, {$rs1}, {$rs2}";
+    }
+
+    public function or(string $rd, string $rs1, string $rs2): void
+    {
+        $this->instructions[] = "ORR {$rd}, {$rs1}, {$rs2}";
+    }
+
     public function addi(string $rd, string $rs1, int $imm): void
     {
         $this->instructions[] = "ADDI {$rd}, {$rs1}, #{$imm}";
@@ -363,6 +378,11 @@ class ArmGenerator
     public function cmp(string $rs1, string $rs2): void
     {
         $this->instructions[] = "CMP {$rs1}, {$rs2}";
+    }
+
+    public function fcmp(string $rs1, string $rs2): void
+    {
+        $this->instructions[] = "FCMP {$rs1}, {$rs2}";
     }
 
     public function beq(string $label): void

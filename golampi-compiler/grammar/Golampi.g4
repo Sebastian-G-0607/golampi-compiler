@@ -25,7 +25,7 @@ returnTypeList  : type                                                  # Single
                 | '(' type (',' type)* ')'                              # MultipleReturn
                 ;
 
-stmt            : 'fmt' '.' 'Println' '(' argList ')'                  # PrintlnStmt
+stmt            : 'fmt' '.' 'Println' '(' argList ')'                   # PrintlnStmt
                 | expr                                                  # ExprStmt
                 | '{' inst* '}'                                         # BlockStmt
                 | 'if' expr stmt ('else' stmt)?                         # IfStmt

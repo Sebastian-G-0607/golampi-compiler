@@ -54,6 +54,8 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
     public string $output;
     public array $functions = [];
     public ArmGenerator $g;
+    private string $continueLabel = "";
+    private string $breakLabel = "";
 
     public function __construct(array $functions, public ErrorsTable $errorRepo, string $output = ""){
         $this->functions = $functions;
@@ -138,6 +140,20 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
         return;
     }
 
+    public function visitContinueStmt(ContinueStmtContext $context): void
+    {
+        $this->g->Comment("Continue statement");
+        $this->g->b($this->continueLabel);
+        return;
+    }
+
+    public function visitBreakStmt(BreakStmtContext $context): void
+    {
+        $this->g->Comment("Break statement");
+        $this->g->b($this->breakLabel);
+        return;
+    }
+
     public function visitPrintlnStmt(PrintlnStmtContext $ctx): void
     {
         // Evaluar argumentos
@@ -189,6 +205,24 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
         return;
     }
 
+    public function visitShortVarDcl(ShortVarDclContext $context):void
+    {
+        if (count($context->ID()) === 1){
+            $this->visit($context->expr(0));
+            $varName = $context->ID(0)->getText();
+            $this->g->tagObject($varName);
+        }
+        else
+        {
+            foreach ($context->expr() as $i => $expr) {
+                $this->visit($expr);
+                $varName = $context->ID($i)->getText();
+                $this->g->tagObject($varName);
+            }
+        }
+        
+    }
+
     public function visitAssign(AssignContext $context): void
     {
         $varName = $context->expr(0);
@@ -205,6 +239,26 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
 
             $this->g->mov(Register::X1, $offset);
             $this->g->add(Register::X1, Register::SP, Register::X1);    // calcular dirección de la variable
+
+            // mover a x2 el valor actual de la variable para operaciones compuestas
+            $this->g->ldr(Register::X2, Register::X1);
+
+            switch ($context->asgnOp()->getText())
+            {
+                case '+=':
+                    $this->g->add(Register::X0, Register::X2, Register::X0);
+                    break;
+                case '-=':
+                    $this->g->sub(Register::X0, Register::X2, Register::X0);
+                    break;
+                case '*=':
+                    $this->g->mul(Register::X0, Register::X2, Register::X0);
+                    break;
+                case '/=':
+                    $this->g->sdiv(Register::X0, Register::X2, Register::X0);
+                    break;
+            }
+
             $this->g->str(Register::X0, Register::X1);                  // almacenar valor en la dirección de la variable
 
             $varObject->type = $lastValue->type; // actualizar tipo de la variable
@@ -226,13 +280,14 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
 
         $this->g->mov(Register::X1, $offset);
         $this->g->add(Register::X1, Register::SP, Register::X1);    // calcular dirección de la variable
-        $this->g->ldr(Register::X0, Register::X1);                  // cargar valor de la variable
+        $this->g->ldr($varObject->type === StackObject::TYPE_FLOAT ? Register::S0 : Register::X0, Register::X1);                  // cargar valor de la variable
 
         // push del valor al stack
-        $this->g->push(Register::X0);
+        $this->g->push($varObject->type === StackObject::TYPE_FLOAT ? Register::S0 : Register::X0);
         
         $newObject = $this->g->cloneObject($varObject);
         $newObject->id = null;
+        $newObject->depth = $this->g->currentDepth();
         
         $this->g->pushObject($newObject);
         $this->g->endInstruction();
@@ -268,6 +323,242 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
     public function visitParens(ParensContext $context): void
     {
         $this->visit($context->expr());
+        return;
+    }
+
+    public function visitAnd(AndContext $context): void
+    {
+        $this->visit($context->expr(0));
+        
+        $this->g->Comment("Perform logical AND operation");
+        $this->g->popObject(Register::X0); // left operand
+        
+        // si el operando derecho es false, no es necesario evaluar el izquierdo (cortocircuito)
+        $endLabel = $this->g->getLabel();
+        $this->g->cbz(Register::X0, $endLabel);
+        
+        // si se encontró un true en el operando izquierdo, se evalúa el derecho
+        $this->visit($context->expr(1));
+        
+        $this->g->popObject(Register::X1);  // righ operand
+        $this->g->mov(Register::X0, 1);     // asumir resultado true
+        $this->g->and(Register::X0, Register::X0, Register::X1);
+
+        $this->g->setLabel($endLabel);
+
+        // push del resultado al stack
+        $this->g->push(Register::X0);
+        $boolObject = $this->g->boolObject();
+        $this->g->pushObject($boolObject);
+        return;
+    }
+
+    public function visitOr(OrContext $context): void
+    {
+        $this->visit($context->expr(0));
+        
+        $this->g->Comment("Perform logical OR operation");
+        $this->g->popObject(Register::X0); // left operand
+        
+        // si el operando derecho es true, no es necesario evaluar el izquierdo (cortocircuito)
+        $endLabel = $this->g->getLabel();
+        $this->g->cbnz(Register::X0, $endLabel);
+        
+        // si se encontró un true en el operando izquierdo, se evalúa el derecho
+        $this->visit($context->expr(1));
+        
+        $this->g->popObject(Register::X1);  // righ operand
+        $this->g->mov(Register::X0, 0);     // asumir resultado true
+        $this->g->or(Register::X0, Register::X0, Register::X1);
+
+        $this->g->setLabel($endLabel);
+
+        // push del resultado al stack
+        $this->g->push(Register::X0);
+        $boolObject = $this->g->boolObject();
+        $this->g->pushObject($boolObject);
+        return;
+    }
+
+    public function visitIfStmt(IfStmtContext $ctx): void
+    {
+        $this->g->Comment("If statement");
+        // evaluar condición
+        $this->visit($ctx->expr());
+        $this->g->popObject(Register::X0);
+
+
+        $hasElseStmt = $ctx->stmt(1);
+        
+        if ($hasElseStmt !== null) {
+            $elseLabel = $this->g->getLabel();
+            $endLabel = $this->g->getLabel();
+
+            // si la condición es false, saltar al bloque else
+            $this->g->cbz(Register::X0, $elseLabel);
+
+            $this->g->Comment("Then block");
+            $this->visit($ctx->stmt(0));
+            $this->g->b($endLabel); // saltar al final del if
+
+            // bloque else
+            $this->g->setLabel($elseLabel);
+            $this->g->Comment("Else block");
+            $this->visit($hasElseStmt);
+
+            $this->g->setLabel($endLabel);
+        } else {
+            $endLabel = $this->g->getLabel();
+            $this->g->cbz(Register::X0, $endLabel);
+
+            $this->g->Comment("Then block");
+            $this->visit($ctx->stmt(0));
+
+            $this->g->setLabel($endLabel);
+        }
+    }
+
+    public function visitWhileStmt(WhileStmtContext $context): void
+    {
+        $this->g->newScope();
+
+        $this->g->Comment("While loop");
+        $previousContinueLabel = $this->continueLabel;
+        $previousBreakLabel = $this->breakLabel;
+
+        $startLabel = $this->g->getLabel();
+        $endLabel = $this->g->getLabel();
+
+        $this->continueLabel = $startLabel;
+        $this->breakLabel = $endLabel;
+
+        $this->g->setLabel($startLabel); // Set the start label
+        $this->g->Comment("Visiting while condition");
+        $this->visit($context->expr()); // Visit the condition
+        $this->g->popObject(Register::X0); // Pop the condition value
+        $this->g->cbz(Register::X0, $endLabel); // If condition is false, jump to end
+        $this->g->Comment("Visiting while block");
+        // Visit the while block
+        foreach($context->inst() as $inst){
+            $this->visit($inst);
+        }
+
+        $this->g->b($startLabel); // Jump to start
+        $this->g->setLabel($endLabel); // Set the end label
+
+        $this->continueLabel = $previousContinueLabel;
+        $this->breakLabel = $previousBreakLabel;
+
+        // salir del entorno
+        $bytesToRemove = $this->g->endScope();
+        
+        if ($bytesToRemove > 0) {
+            $this->g->mov(Register::X0, $bytesToRemove);
+            $this->g->add(Register::SP, Register::SP, Register::X0); // limpiar stack al salir del scope
+        }
+
+        $this->g->endInstruction();
+
+        return;
+    }
+
+    public function visitInfiniteForStmt(InfiniteForStmtContext $context): void
+    {
+        $this->g->newScope();
+
+        $this->g->Comment("Infinite for loop");
+        $previousContinueLabel = $this->continueLabel;
+        $previousBreakLabel = $this->breakLabel;
+
+        $startLabel = $this->g->getLabel();
+        $endLabel = $this->g->getLabel();
+
+        $this->continueLabel = $startLabel;
+        $this->breakLabel = $endLabel;
+
+        $this->g->setLabel($startLabel); // Set the start label
+        $this->g->Comment("Visiting infinite loop");
+        // Visit block
+        foreach($context->inst() as $inst){
+            $this->visit($inst);
+        }
+
+        $this->g->b($startLabel); // Jump to start
+        $this->g->setLabel($endLabel); // Set the end label
+
+        $this->continueLabel = $previousContinueLabel;
+        $this->breakLabel = $previousBreakLabel;
+
+        // salir del entorno
+        $bytesToRemove = $this->g->endScope();
+        
+        if ($bytesToRemove > 0) {
+            $this->g->mov(Register::X0, $bytesToRemove);
+            $this->g->add(Register::SP, Register::SP, Register::X0); // limpiar stack al salir del scope
+        }
+
+        $this->g->endInstruction();
+
+        return;
+    }
+
+    public function visitForStmt(ForStmtContext $context): void
+    {
+        $this->g->newScope();
+
+        $this->g->Comment("For loop");
+        $previousContinueLabel = $this->continueLabel;
+        $previousBreakLabel = $this->breakLabel;
+
+        $startLabel = $this->g->getLabel();
+        $endLabel = $this->g->getLabel();
+        $incrementLabel = $this->g->getLabel();
+
+        $this->continueLabel = $incrementLabel;
+        $this->breakLabel = $endLabel;
+
+        $this->g->Comment("Visiting for init");
+        $this->visit($context->forInit());      // Visit init statement
+        $this->g->setLabel($startLabel);        // Set the start label
+        
+        $this->visit($context->expr(0));        // Visit condition 
+        $this->g->popObject(Register::X0);      // Pop condition value
+
+        $this->g->cbz(Register::X0, $endLabel); // If condition is false, jump to end
+        
+        $this->g->Comment("Visiting for block");
+        $this->g->newScope();
+        foreach($context->inst() as $inst){
+            $this->visit($inst);
+        }
+        $bytesToRemoveBlock = $this->g->endScope();
+        
+        if ($bytesToRemoveBlock > 0) {
+            $this->g->Comment("Cleaning up stack for for block");
+            $this->g->mov(Register::X0, $bytesToRemoveBlock);
+            $this->g->add(Register::SP, Register::SP, Register::X0);
+        }
+
+        $this->g->setLabel($incrementLabel);    // Set the increment label
+        $this->g->Comment("Visiting for increment");
+        $this->visit($context->expr(1));        // Visit increment statement
+
+        $this->g->b($startLabel);               // Jump to start
+        $this->g->setLabel($endLabel);          // Set the end label
+
+        $this->continueLabel = $previousContinueLabel;
+        $this->breakLabel = $previousBreakLabel;
+
+        // salir del entorno
+        $bytesToRemove = $this->g->endScope();
+        
+        if ($bytesToRemove > 0) {
+            $this->g->mov(Register::X0, $bytesToRemove);
+            $this->g->add(Register::SP, Register::SP, Register::X0); // limpiar stack al salir del scope
+        }
+
+        $this->g->endInstruction();
+
         return;
     }
 
@@ -743,19 +1034,53 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
         $left = $this->g->popObject($leftType === StackObject::TYPE_FLOAT ? Register::S0 : Register::X0);  // left operand
 
         // int op int
-        if ($left->type === StackObject::TYPE_INT && $right->type ) {
+        if ($left->type === StackObject::TYPE_INT && $right->type === StackObject::TYPE_INT) {
             $this->g->comment("Perform integer comparison");
             $this->g->cmp(Register::X0, Register::X1);   
         }
         // float op float
+        else if ($left->type === StackObject::TYPE_FLOAT && $right->type === StackObject::TYPE_FLOAT) {
+            $this->g->comment("Perform float comparison");
+            $this->g->fcmp(Register::S0, Register::S1);
+        }
         // int op float  (promoción)
+        else if ($left->type === StackObject::TYPE_INT && $right->type === StackObject::TYPE_FLOAT) {
+            $this->g->comment("Promote integer to float and perform comparison");
+            $this->g->scvtf(Register::S0, Register::X0);                        // promover operando izquierdo a float
+            $this->g->fcmp(Register::S0, Register::S1);
+        }
         // float op int  (promoción)
+        else if ($left->type === StackObject::TYPE_FLOAT && $right->type === StackObject::TYPE_INT) {
+            $this->g->comment("Promote integer to float and perform comparison");
+            $this->g->scvtf(Register::S1, Register::X1);                        // promover operando derecho a float
+            $this->g->fcmp(Register::S0, Register::S1);
+        }
         // string op string
         // int op rune
+        else if (($left->type === StackObject::TYPE_INT && $right->type === StackObject::TYPE_RUNE) ||
+                 ($left->type === StackObject::TYPE_RUNE && $right->type === StackObject::TYPE_INT))
+        {
+            $this->g->comment("Perform comparison between int and rune");
+            $this->g->cmp(Register::X0, Register::X1);
+        }
         // float op rune
-        // rune op int
+        else if ($left->type === StackObject::TYPE_FLOAT && $right->type === StackObject::TYPE_RUNE) {
+            $this->g->comment("Promote rune to float and perform comparison");
+            $this->g->scvtf(Register::S1, Register::X1);                        // promover operando derecho a float
+            $this->g->fcmp(Register::S0, Register::S1);
+        }
         // rune op float
+        else if ($left->type === StackObject::TYPE_RUNE && $right->type === StackObject::TYPE_FLOAT) {
+            $this->g->comment("Promote rune to float and perform comparison");
+            $this->g->scvtf(Register::S0, Register::X0);                        // promover operando izquierdo a float
+            $this->g->fcmp(Register::S0, Register::S1);
+        }
         // rune op rune
+        else if ($left->type === StackObject::TYPE_RUNE && $right->type === StackObject::TYPE_RUNE) {
+            $this->g->comment("Perform comparison between runes");
+            $this->g->cmp(Register::X0, Register::X1);
+        }
+
         $trueLabel = $this->g->getLabel();
         $endLabel = $this->g->getLabel();
 
@@ -774,6 +1099,103 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
                 break;
             case '>=':
                 $this->g->bGe($trueLabel);
+                $this->g->endInstruction();
+                break;
+        }
+
+        // si no se salta a trueLabel, el resultado es false:
+        $this->g->mov((Register::X0), 0);
+        $this->g->push(Register::X0);
+        $this->g->b($endLabel);
+        $this->g->endInstruction();
+
+        // definicion de trueLabel
+        $this->g->setLabel($trueLabel);
+        $this->g->mov((Register::X0), 1); // resultado para comparación verdadera: true
+        $this->g->push(Register::X0);
+        $this->g->endInstruction();
+
+        // definicion de endLabel, no tiene código específico, solo sirve como punto de salto para finalizar la comparación
+        $this->g->setLabel($endLabel);
+
+        $boolObject = $this->g->boolObject();
+        $this->g->pushObject($boolObject);
+        return;
+    }
+
+    public function visitEquality(EqualityContext $context)
+    {
+        $this->g->Comment("Equality expression");
+        $op = $context->op->getText();
+
+        $this->visit($context->expr(0)); // left operand
+        $this->visit($context->expr(1)); // right operand
+
+        // pop operands from stack
+        $rightType = $this->g->topObject()->type;   // tipo del operando derecho
+        $right = $this->g->popObject($rightType === StackObject::TYPE_FLOAT ? Register::S1 : Register::X1); // right operand
+
+        $leftType = $this->g->topObject()->type;    // tipo del operando izquierdo
+        $left = $this->g->popObject($leftType === StackObject::TYPE_FLOAT ? Register::S0 : Register::X0);  // left operand
+
+        // int op int
+        if ($left->type === StackObject::TYPE_INT && $right->type === StackObject::TYPE_INT) {
+            $this->g->comment("Perform integer comparison");
+            $this->g->cmp(Register::X0, Register::X1);   
+        }
+        // float op float
+        else if ($left->type === StackObject::TYPE_FLOAT && $right->type === StackObject::TYPE_FLOAT) {
+            $this->g->comment("Perform float comparison");
+            $this->g->fcmp(Register::S0, Register::S1);
+        }
+        // int op float  (promoción)
+        else if ($left->type === StackObject::TYPE_INT && $right->type === StackObject::TYPE_FLOAT) {
+            $this->g->comment("Promote integer to float and perform comparison");
+            $this->g->scvtf(Register::S0, Register::X0);                        // promover operando izquierdo a float
+            $this->g->fcmp(Register::S0, Register::S1);
+        }
+        // float op int  (promoción)
+        else if ($left->type === StackObject::TYPE_FLOAT && $right->type === StackObject::TYPE_INT) {
+            $this->g->comment("Promote integer to float and perform comparison");
+            $this->g->scvtf(Register::S1, Register::X1);                        // promover operando derecho a float
+            $this->g->fcmp(Register::S0, Register::S1);
+        }
+        // string op string
+        // int op rune
+        else if (($left->type === StackObject::TYPE_INT && $right->type === StackObject::TYPE_RUNE) ||
+                 ($left->type === StackObject::TYPE_RUNE && $right->type === StackObject::TYPE_INT))
+        {
+            $this->g->comment("Perform comparison between int and rune");
+            $this->g->cmp(Register::X0, Register::X1);
+        }
+        // float op rune
+        else if ($left->type === StackObject::TYPE_FLOAT && $right->type === StackObject::TYPE_RUNE) {
+            $this->g->comment("Promote rune to float and perform comparison");
+            $this->g->scvtf(Register::S1, Register::X1);                        // promover operando derecho a float
+            $this->g->fcmp(Register::S0, Register::S1);
+        }
+        // rune op float
+        else if ($left->type === StackObject::TYPE_RUNE && $right->type === StackObject::TYPE_FLOAT) {
+            $this->g->comment("Promote rune to float and perform comparison");
+            $this->g->scvtf(Register::S0, Register::X0);                        // promover operando izquierdo a float
+            $this->g->fcmp(Register::S0, Register::S1);
+        }
+        // rune op rune
+        else if ($left->type === StackObject::TYPE_RUNE && $right->type === StackObject::TYPE_RUNE) {
+            $this->g->comment("Perform comparison between runes");
+            $this->g->cmp(Register::X0, Register::X1);
+        }
+
+        $trueLabel = $this->g->getLabel();
+        $endLabel = $this->g->getLabel();
+
+        switch ($op) {
+            case '==':
+                $this->g->bEq($trueLabel);
+                $this->g->endInstruction();
+                break;
+            case '!=':
+                $this->g->bNe($trueLabel);
                 $this->g->endInstruction();
                 break;
         }

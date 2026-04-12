@@ -194,7 +194,7 @@ class InterpreterVisitor extends GolampiBaseVisitor
                 $this->currentEnvironment->declareVariable($name, $value, $token);
             } catch (SemanticError $e) {
                 $this->output .= $this->errorRepo->addSemantic(
-                    "Identifier '$name' has already been declared",
+                    "Variable '$name' already declared",
                     $token->getLine(), $token->getCharPositionInLine() + 1
                 );
             }
@@ -245,7 +245,7 @@ class InterpreterVisitor extends GolampiBaseVisitor
                 $this->currentEnvironment->declareVariable($name, $value, $token);
             } catch (SemanticError $e) {
                 $this->output .= $this->errorRepo->addSemantic(
-                    "Identifier '$name' has already been declared",
+                    "Variable '$name' already declared",
                     $token->getLine(), $token->getCharPositionInLine() + 1
                 );
             }
@@ -288,7 +288,7 @@ class InterpreterVisitor extends GolampiBaseVisitor
             $this->currentEnvironment->declareVariable($name, $this->constValue($context->type()->getText(), $expression->value), $token);
         } catch (SemanticError $e) {
             $this->output .= $this->errorRepo->addSemantic(
-                "Identifier '$name' has already been declared",
+                "Constant '$name' already declared",
                 $token->getLine(), $token->getCharPositionInLine() + 1
             );
         }
@@ -319,7 +319,7 @@ class InterpreterVisitor extends GolampiBaseVisitor
                     $this->currentEnvironment->declareVariable($name, $exp, $token);
                 } catch (SemanticError $e) {
                     $this->output .= $this->errorRepo->addSemantic(
-                        "Identifier '$name' has already been declared",
+                        "Variable '$name' already declared",
                         $token->getLine(), $token->getCharPositionInLine() + 1
                     );
                 }
@@ -365,7 +365,7 @@ class InterpreterVisitor extends GolampiBaseVisitor
                     $this->currentEnvironment->declareVariable($name, $value, $token);
                 } catch (SemanticError $e) {
                     $this->output .= $this->errorRepo->addSemantic(
-                        "Identifier '$name' has already been declared",
+                        "Variable '$name' already declared",
                         $token->getLine(), $token->getCharPositionInLine() + 1
                     );
                 }
@@ -470,9 +470,28 @@ class InterpreterVisitor extends GolampiBaseVisitor
 
         try {
             while ($condition->value) {
+                // foreach ($context->inst() as $inst) {
+                //     $this->visit($inst);
+                // }
+                // if ($context->expr(1) !== null) {
+                //     $this->visit($context->expr(1));
+                // }
+                // $condition = $this->visit($context->expr(0));
+
+                // 1. Crear entorno del bloque para esta iteración
+                $blockEnvironment = new Environment($this->currentEnvironment, Environment::nextScopeName('for_block'));
+                $prevEnvironment = $this->currentEnvironment;
+                $this->currentEnvironment = $blockEnvironment;
+
+                // 2. Visitar instrucciones del bloque
                 foreach ($context->inst() as $inst) {
                     $this->visit($inst);
                 }
+
+                // 3. Restaurar entorno ANTES del post-incremento
+                $this->currentEnvironment = $prevEnvironment;
+
+                // 4. Evaluar incremento y condición con el entorno original del for
                 if ($context->expr(1) !== null) {
                     $this->visit($context->expr(1));
                 }
@@ -505,9 +524,15 @@ class InterpreterVisitor extends GolampiBaseVisitor
 
         try{
             while ($condition->value) {
+                $blockEnvironment = new Environment($this->currentEnvironment, Environment::nextScopeName('while_block'));
+                $prevEnvironment = $this->currentEnvironment;
+                $this->currentEnvironment = $blockEnvironment;
+
                 foreach ($context->inst() as $inst) {
                     $this->visit($inst);
                 }
+
+                $this->currentEnvironment = $prevEnvironment;
                 $condition = $this->visit($context->expr());
             }
         }
@@ -524,9 +549,15 @@ class InterpreterVisitor extends GolampiBaseVisitor
         $initialEnvironment = $this->currentEnvironment;
         try {
             while (true) {
+                $blockEnvironment = new Environment($this->currentEnvironment, Environment::nextScopeName('infinite_for_block'));
+                $prevEnvironment = $this->currentEnvironment;
+                $this->currentEnvironment = $blockEnvironment;
+
                 foreach ($context->inst() as $inst) {
                     $this->visit($inst);
                 }
+
+                $this->currentEnvironment = $prevEnvironment;
             }
         } catch (BreakException $e) {
             $this->currentEnvironment = $initialEnvironment;
@@ -545,10 +576,7 @@ class InterpreterVisitor extends GolampiBaseVisitor
             }
         }
 
-        $line = $context->getStart()->getLine();
-        $column = $context->getStart()->getCharPositionInLine() + 1;
-
-        throw new ReturnException($values, $line, $column);
+        throw new ReturnException($values);
     }
 
     public function visitContinueStmt(ContinueStmtContext $context) {
