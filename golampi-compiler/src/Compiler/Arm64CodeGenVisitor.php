@@ -418,6 +418,69 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
         }
     }
 
+    public function visitSwitchStmt(SwitchStmtContext $context): void
+    {
+        $this->g->Comment("Switch statement");
+        $this->visit($context->expr());
+
+        // $type = $this->g->topObject()->type;
+        // $this->g->popObject($type === StackObject::TYPE_FLOAT ? Register::S0 : Register::X0); // valor a comparar
+        $endLabel = $this->g->getLabel();
+
+        foreach($context->case() as $case) {
+            $this->g->Comment("Evaluating case");
+            foreach($case->expr() as $caseExpr) {
+                $this->visit($caseExpr);
+                $type = $this->g->topObject()->type;
+                $this->g->popObject($type === StackObject::TYPE_FLOAT ? Register::S1 : Register::X1); // valor del case
+
+                $this->g->ldr(Register::X0, Register::SP); // valor del switch (siempre estará en la cima de la pila)
+
+                $nextCaseLabel = $this->g->getLabel();
+                $this->g->cmp(Register::X0, Register::X1);
+                $this->g->bne($nextCaseLabel); // si no son iguales, evaluar siguiente case
+
+                // caso coincidente
+                $this->g->newScope();
+
+                foreach($case->inst() as $inst) {
+                    $this->visit($inst);
+                }
+                
+                $bytesToRemove = $this->g->endScope();
+        
+                if ($bytesToRemove > 0) {
+                    $this->g->mov(Register::X0, $bytesToRemove);
+                    $this->g->add(Register::SP, Register::SP, Register::X0); // limpiar stack al salir del scope
+                }        
+                $this->g->b($endLabel); // saltar al final del switch
+
+                $this->g->setLabel($nextCaseLabel); // etiqueta para siguiente case
+            }
+        }
+
+        // caso default
+        $this->g->newScope();
+
+        foreach($context->inst() as $inst) {
+            $this->visit($inst);
+        }
+        
+        $bytesToRemove = $this->g->endScope();
+
+        if ($bytesToRemove > 0) {
+            $this->g->mov(Register::X0, $bytesToRemove);
+            $this->g->add(Register::SP, Register::SP, Register::X0); // limpiar stack al salir del scope
+        }
+
+        // borrar valor del switch de la cima de la pila
+        $this->g->popObject(Register::X0);
+
+        $this->g->setLabel($endLabel); // etiqueta para el final del switch
+
+        return;
+    }
+
     public function visitWhileStmt(WhileStmtContext $context): void
     {
         $this->g->newScope();
