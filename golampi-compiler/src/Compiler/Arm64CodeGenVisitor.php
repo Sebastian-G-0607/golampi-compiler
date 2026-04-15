@@ -205,6 +205,17 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
         return;
     }
 
+    public function visitConstDcl(ConstDclContext $context): void
+    {
+        $constName = $context->ID(0)->getText();
+        $this->g->Comment("Declare constant: {$constName}");
+
+        $this->visit($context->expr(0));
+        $this->g->tagObject($constName);      // nombrar el ultimo elemento de la pila
+        $this->g->endInstruction();
+        return;
+    }
+
     public function visitShortVarDcl(ShortVarDclContext $context):void
     {
         if (count($context->ID()) === 1){
