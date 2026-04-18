@@ -2,8 +2,11 @@
 
 use Context\ArrayAccessContext;
 use Context\ArrayTypeAltContext;
+use Context\PrimitiveTypeContext;
+use Context\TypeContext;
 use Context\AssignContext;
 use Context\DeclContext;
+use Context\ExpListContext;
 use Context\ExprContext;
 use Context\IntContext;
 use Context\VarDclContext;
@@ -65,11 +68,6 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
     
     public function executeMain(): void
     {
-        if (!isset($this->functions['main'])) {
-            $this->output .= $this->errorRepo->addSemantic("Function 'main' not found", 0, 0);
-            return;
-        }
-        
         $mainCtx = $this->functions['main'];
 
         foreach ($mainCtx->inst() as $inst) {
@@ -136,7 +134,7 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
     public function visitExprStmt(ExprStmtContext $context): void
     {
         $this->visit($context->expr());
-        $this->g->popObject(Register::X0); // limpiar resultado de la expresión
+        $this->g->popObject(Register::X0);          // limpiar resultado de la expresión
         return;
     }
 
@@ -196,21 +194,168 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
 
     public function visitVarDcl(VarDclContext $context): void
     {
-        $varName = $context->ID(0)->getText();
-        $this->g->Comment("Declare variable: {$varName}");
+        if (count($context->ID()) === 1){
+            $type = $context->type();
+            if ($type instanceof ArrayTypeAltContext) {
+                $arrayDimensions = $this->extractArrayDimensions($type);
 
-        $this->visit($context->expr(0));
-        $this->g->tagObject($varName);      // nombrar el ultimo elemento de la pila
-        $this->g->endInstruction();
+                // si el tipo es string
+                if ($type->primitive()->getText() === 'string')
+                {
+                    $array = $this->visit($context->expr(0));
+                    $arrayObject = $this->g->arrayObject();
+                    $arrayObject->id = $context->ID(0)->getText();
+                    $arrayObject->dimensions = $arrayDimensions;
+                    $this->g->pushConstant($arrayObject, $array);
+                    return;
+                }
+                // visitar el arreglo
+                else
+                {
+                    $array = $this->visit($context->expr(0));
+                    $arrayObject = $this->g->arrayObject();
+                    $arrayObject->id = $context->ID(0)->getText();
+                    $arrayObject->dimensions = $arrayDimensions;
+                    $this->g->pushConstant($arrayObject, $array);
+                    return;
+                }
+            }
+
+            $varName = $context->ID(0)->getText();
+            $this->g->Comment("Declare variable: {$varName}");
+
+            $this->visit($context->expr(0));
+            $this->g->tagObject($varName);      // nombrar el ultimo elemento de la pila
+            $this->g->endInstruction();
+        }
+        else
+        {
+            foreach ($context->expr() as $i => $expr) {
+                $this->g->Comment("Declare variable: {$varName}");
+                $this->visit($expr);
+                $varName = $context->ID($i)->getText();
+                $this->g->tagObject($varName);
+            }
+        }
         return;
+    }
+
+    public function visitArrayExpr(ArrayExprContext $context): array
+    {
+        return $this->visit($context->arrayExp());
+    }
+
+    public function visitArrayLiteralExpr(ArrayLiteralExprContext $context): array
+    {
+        $plainArray = [];
+
+        $typeName = $this->getPrimitiveTypeName($context->type());
+        if ($typeName === null) {
+            return [];
+        }
+
+        // obtener el array plano con los valores literales a guardar
+        switch($typeName)
+        {
+            case "string":
+                $array = $this->getPlainArray($context->array(), $plainArray, 'string');
+                break;
+            case "int":
+                $array = $this->getPlainArray($context->array(), $plainArray, 'int');
+                break;
+            case "float":
+                $array = $this->getPlainArray($context->array(), $plainArray, 'float');
+                break;
+            case "bool":
+                $array = $this->getPlainArray($context->array(), $plainArray, 'bool');
+                break;
+            case "rune":
+                $array = $this->getPlainArray($context->array(), $plainArray, 'rune');
+                break;
+        }
+        return $array;
+    }
+
+    private function getPrimitiveTypeName(?TypeContext $typeContext): ?string
+    {
+        if ($typeContext === null) {
+            return null;
+        }
+
+        if (!($typeContext instanceof PrimitiveTypeContext) && !($typeContext instanceof ArrayTypeAltContext)) {
+            return null;
+        }
+
+        return $typeContext->primitive()?->getText();
+    }
+
+    private function extractArrayDimensions(ArrayTypeAltContext $typeContext): ?array
+    {
+        $dimensions = [];
+
+        foreach ($typeContext->expr() as $dimensionExpr) {
+            $rawValue = $dimensionExpr->getText();
+            if (!is_numeric($rawValue)) {
+                return null;
+            }
+
+            $dimensions[] = intval($rawValue);
+        }
+
+        return $dimensions;
+    }
+
+    private function rowMajorStride(array $dimensions, int $dimensionIndex): int
+    {
+        $stride = 1;
+        for ($i = $dimensionIndex + 1; $i < count($dimensions); $i++) {
+            $stride *= $dimensions[$i];
+        }
+
+        return $stride;
+    }
+
+    // public function visitArrayLiteral(ArrayLiteralContext $context): void
+    // {
+    //     $plainArray = [];
+    //     $exp = $context->getChild(0);
+    //     if ($exp instanceof ExpListContext) {
+    //         foreach ($exp->expr() as $value){
+    //             $text = $value->getText();
+    //             $plainArray[] = $text;
+    //         }
+    //     }
+    //     else if ($exp instanceof ArrayListContext) {
+    //         foreach ($context->arrayList()->expr() as $expr) {
+    //             $this->visit($expr);
+    //             $plainArray[] = $this->g->popObject(Register::X0);
+    //         }
+    //     }
+    // }
+
+    public function getPlainArray(ArrayLiteralContext $context, array &$plainArray, string $type): array
+    {
+        $child = $context->getChild(1);
+        if ($child instanceof ExpListContext){
+            foreach ($child->expr() as $expr){
+                $plainArray[] = $this->parseArrayLiteralValue($expr->getText(), $type);
+            }
+        }
+        else if ($child instanceof ArrayListContext){
+            foreach ($child->array() as $array) {
+                $this->getPlainArray($array, $plainArray, $type);
+            }
+        }
+
+        return $plainArray;
     }
 
     public function visitConstDcl(ConstDclContext $context): void
     {
-        $constName = $context->ID(0)->getText();
+        $constName = $context->ID()->getText();
         $this->g->Comment("Declare constant: {$constName}");
 
-        $this->visit($context->expr(0));
+        $this->visit($context->expr());
         $this->g->tagObject($constName);      // nombrar el ultimo elemento de la pila
         $this->g->endInstruction();
         return;
@@ -234,6 +379,27 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
         
     }
 
+    private function parseArrayLiteralValue(string $rawValue, string $type): mixed
+    {
+        switch ($type) {
+            case 'int':
+                return intval($rawValue);
+            case 'float':
+                return floatval($rawValue);
+            case 'bool':
+                return strtolower($rawValue) === 'true';
+            case 'string':
+                $unquoted = substr($rawValue, 1, -1);
+                return stripcslashes($unquoted);
+            case 'rune':
+                $unquoted = substr($rawValue, 1, -1);
+                $decoded = stripcslashes($unquoted);
+                return isset($decoded[0]) ? ord($decoded[0]) : 0;
+            default:
+                return $rawValue;
+        }
+    }
+
     public function visitAssign(AssignContext $context): void
     {
         $varName = $context->expr(0);
@@ -244,7 +410,7 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
             $this->g->Comment("Assign to variable: {$varName}");
 
             $this->visit($context->expr(1));
-            $lastValue = $this->g->popObject(Register::X0); // obtener valor a asignar
+            $lastValue = $this->g->popObject(Register::X0);             // obtener valor a asignar
 
             [$offset, $varObject] = $this->g->getObject($varName);
 
@@ -272,7 +438,7 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
 
             $this->g->str(Register::X0, Register::X1);                  // almacenar valor en la dirección de la variable
 
-            $varObject->type = $lastValue->type; // actualizar tipo de la variable
+            $varObject->type = $lastValue->type;                        // actualizar tipo de la variable
 
             // en el lenguaje se define que una asignación retorna un valor
             $this->g->push(Register::X0);
@@ -632,6 +798,87 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
         }
 
         $this->g->endInstruction();
+
+        return;
+    }
+
+    public function visitCallee(CalleeContext $context): void
+    {
+        // si es una función:
+        
+        // Nombre del arreglo base (ej: a en a[1][1]).
+        $arrayName = $context->expr()->getText();
+
+        // Offset y objeto base del arreglo en el stack virtual.
+        [$baseOffset, $baseObject] = $this->g->getObject($arrayName);
+
+        // Dimensiones declaradas del arreglo.
+        $dimensions = $baseObject->dimensions;
+
+        // Traza de depuración en ensamblador.
+        $this->g->Comment("Array access (row-major): {$arrayName}");
+        $this->g->mov(Register::X2, 0); // acumulador de índice lineal
+
+        // Recorre cada acceso [] del callee.
+        foreach ($context->call() as $i => $call) {
+            /** @var ArrayAccessContext $call */
+
+            // Evalúa el índice i-ésimo.
+            $this->visit($call->expr());
+
+            // Extrae el índice evaluado en x3.
+            $this->g->popObject(Register::X3);
+
+            // Si no es la última dimensión, aplica stride row-major.
+            if ($dimensions !== null && count($dimensions) > 1 && $i < count($dimensions) - 1) {
+                // stride = producto de dimensiones a la derecha.
+                $stride = $this->rowMajorStride($dimensions, $i);
+
+                // Carga stride en x4.
+                $this->g->mov(Register::X4, $stride);
+
+                // x3 = índice actual * stride.
+                $this->g->mul(Register::X3, Register::X3, Register::X4);
+            }
+
+            // Acumula aporte al índice lineal final.
+            $this->g->add(Register::X2, Register::X2, Register::X3);
+        }
+
+        // x1 = dirección base del arreglo en memoria.
+        $this->g->mov(Register::X1, $baseOffset);
+        $this->g->add(Register::X1, Register::SP, Register::X1);
+
+        // Convierte índice lineal a desplazamiento en bytes (16 por elemento).
+        $this->g->mov(Register::X4, 16);
+        $this->g->mul(Register::X2, Register::X2, Register::X4);
+
+        // Dirección final = base - desplazamiento (stack decrece).
+        $this->g->sub(Register::X1, Register::X1, Register::X2);
+
+        // Selecciona registro según tipo del elemento.
+        $targetRegister = $baseObject->type === StackObject::TYPE_FLOAT ? Register::S0 : Register::X0;
+
+        // Carga el elemento desde memoria.
+        $this->g->ldr($targetRegister, Register::X1);
+
+        // Vuelve a apilar el valor cargado.
+        $this->g->push($targetRegister);
+
+        // Clona metadata para el valor resultante.
+        $resultObject = $this->g->cloneObject($baseObject);
+
+        // Ya no representa una variable con id.
+        $resultObject->id = null;
+
+        // Marca profundidad actual.
+        $resultObject->depth = $this->g->currentDepth();
+
+        // El resultado es un elemento, no un arreglo completo.
+        $resultObject->dimensions = null;
+
+        // Registra el resultado en el stack virtual.
+        $this->g->pushObject($resultObject);
 
         return;
     }

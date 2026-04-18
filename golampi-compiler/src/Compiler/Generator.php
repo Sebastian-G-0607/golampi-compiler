@@ -18,13 +18,15 @@ class StackObject
     public int $length;
     public int $depth;
     public ?string $id;
+    public ?array $dimensions;
 
-    public function __construct(string $type, int $length, int $depth, ?string $id = null)
+    public function __construct(string $type, int $length, int $depth, ?string $id = null, ?array $dimensions = null)
     {
         $this->type = $type;
         $this->length = $length;
         $this->depth = $depth;
         $this->id = $id;
+        $this->dimensions = $dimensions;
     }
 }
 
@@ -125,6 +127,75 @@ class ArmGenerator
                 $this->mov(Register::X0, $value ? 1 : 0);
                 $this->push(Register::X0);
                 break;
+            
+            case StackObject::TYPE_ARRAY:
+                $array = $value;
+                $arrayLength = count($array);
+                
+                $obj->length = $arrayLength * 16;   // cada elemento del array ocupa 16 bytes en la pila virtual
+
+                $element = $array[0];
+                
+                // guardar el primer elemento en el stack y nombrarlo
+                if (is_int($element)) {
+                    $elementObj = $this->intObject();
+                    $this->pushConstant($elementObj, $element);
+                    $this->tagObject($obj->id);
+                    $this->setTopArrayDimensions($obj->dimensions);
+
+                    // recorrer el resto de elementos del array y guardarlos en el stack
+                    for ($i = 1; $i < count($array); $i++) {
+                        $element = $array[$i];
+                        $elementObj = $this->intObject();
+                        $this->pushConstant($elementObj, $element);
+                    }
+                    return;
+
+                } elseif (is_float($element)) {
+                    $elementObj = $this->floatObject();
+                    $this->pushConstant($elementObj, $element);
+                    $this->tagObject($obj->id);
+                    $this->setTopArrayDimensions($obj->dimensions);
+
+                    // recorrer el resto de elementos del array y guardarlos en el stack
+                    for ($i = 1; $i < count($array); $i++) {
+                        $element = $array[$i];
+                        $elementObj = $this->floatObject();
+                        $this->pushConstant($elementObj, $element);
+                    }
+                    return;
+
+                } elseif (is_string($element)) {
+                    $elementObj = $this->stringObject();
+                    $this->pushConstant($elementObj, $element);
+                    $this->tagObject($obj->id);
+                    $this->setTopArrayDimensions($obj->dimensions);
+
+                    // recorrer el resto de elementos del array y guardarlos en el stack
+                    for ($i = 1; $i < count($array); $i++) {
+                        $element = $array[$i];
+                        $elementObj = $this->stringObject();
+                        $this->pushConstant($elementObj, $element);
+                    }
+                    return;
+
+                } elseif (is_bool($element)) {
+                    $elementObj = $this->boolObject();
+                    $this->pushConstant($elementObj, $element);
+                    $this->tagObject($obj->id);
+                    $this->setTopArrayDimensions($obj->dimensions);
+
+                    // recorrer el resto de elementos del array y guardarlos en el stack
+                    for ($i = 1; $i < count($array); $i++) {
+                        $element = $array[$i];
+                        $elementObj = $this->boolObject();
+                        $this->pushConstant($elementObj, $element);
+                    }
+                    return;
+
+                } else {
+                    throw new \Exception("Unsupported array element type: " . gettype($element));
+                }
         }
 
         $this->pushObject($obj);
@@ -147,32 +218,45 @@ class ArmGenerator
 
     public function intObject(): StackObject
     {
-        return new StackObject(StackObject::TYPE_INT, 8, $this->depth);
+        return new StackObject(StackObject::TYPE_INT, 16, $this->depth);
     }
 
     public function floatObject(): StackObject
     {
-        return new StackObject(StackObject::TYPE_FLOAT, 8, $this->depth);
+        return new StackObject(StackObject::TYPE_FLOAT, 16, $this->depth);
     }
 
     public function stringObject(): StackObject
     {
-        return new StackObject(StackObject::TYPE_STRING, 8, $this->depth);
+        return new StackObject(StackObject::TYPE_STRING, 16, $this->depth);
     }
 
     public function runeObject(): StackObject
     {
-        return new StackObject(StackObject::TYPE_RUNE, 8, $this->depth);
+        return new StackObject(StackObject::TYPE_RUNE, 16, $this->depth);
     }
 
     public function boolObject(): StackObject
     {
-        return new StackObject(StackObject::TYPE_BOOL, 8, $this->depth);
+        return new StackObject(StackObject::TYPE_BOOL, 16, $this->depth);
+    }
+
+    public function arrayObject(): StackObject
+    {
+        return new StackObject(StackObject::TYPE_ARRAY, 16, $this->depth);
     }
 
     public function cloneObject(StackObject $obj): StackObject
     {
-        return new StackObject($obj->type, $obj->length, $obj->depth, $obj->id);
+        return new StackObject($obj->type, $obj->length, $obj->depth, $obj->id, $obj->dimensions);
+    }
+
+    private function setTopArrayDimensions(?array $dimensions): void
+    {
+        $top = end($this->stack);
+        if ($top instanceof StackObject) {
+            $top->dimensions = $dimensions;
+        }
     }
 
     public function newScope(): void
@@ -312,12 +396,12 @@ class ArmGenerator
 
     public function push(string $rs): void
     {
-        $this->instructions[] = "STR {$rs}, [SP, #-8]!";
+        $this->instructions[] = "STR {$rs}, [SP, #-16]!";
     }
 
     public function pop(string $rd): void
     {
-        $this->instructions[] = "LDR {$rd}, [SP], #8";
+        $this->instructions[] = "LDR {$rd}, [SP], #16";
     }
 
     public function svc(): void
@@ -439,7 +523,7 @@ class ArmGenerator
     {
         $this->mov(Register::X0, 0);
         $this->mov(Register::X8, 93); // syscall number for exit
-        $this->svc(); // make syscall
+        $this->svc();                 // make syscall
     }
 
     public function printInteger(string $rs): void
