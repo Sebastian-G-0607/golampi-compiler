@@ -1,11 +1,13 @@
 <?php
 
+require_once __DIR__ . '/FrameVisitor.php';
+
 use Context\ArrayAccessContext;
 use Context\ArrayTypeAltContext;
 use Context\PrimitiveTypeContext;
 use Context\TypeContext;
 use Context\AssignContext;
-use Context\DeclContext;
+use Context\FuncDclContext;
 use Context\ExpListContext;
 use Context\ExprContext;
 use Context\IntContext;
@@ -23,12 +25,9 @@ use Context\ReturnStmtContext;
 use Context\BreakStmtContext;
 use Context\ArrayExprContext;
 use Context\ArrayLiteralExprContext;
-use Dom\Comment;
-use Slim\Psr7\Message;
 use Context\AddSubContext;
 use Context\MulDivModContext;
 use Context\ExprStmtContext;
-use Context\NegateContext;
 use Context\RelationalContext;
 use Context\EqualityContext;
 use Context\AndContext;
@@ -36,7 +35,6 @@ use Context\OrContext;
 use Context\ParensContext;
 use Context\FloatContext;
 use Context\BoolContext;
-use Context\NilContext;
 use Context\StringContext;
 use Context\RuneContext;
 use Context\PrintlnStmtContext;
@@ -48,9 +46,21 @@ use Context\ValArgContext;
 use Context\FuncCallContext;
 use Context\ArrayLiteralContext;
 use Context\ArrayListContext;
-use Context\NotContext;
+use Context\ValueParamContext;
+use Context\RefParamContext;
 use Context\PostIncContext;
 use Context\PostDecContext;
+class FunctionMetadata
+{
+    public int $FrameSize;
+    public string $ReturnType;
+
+    public function __construct(int $frameSize, string $returnType)
+    {
+        $this->FrameSize = $frameSize;
+        $this->ReturnType = $returnType;
+    }
+}
 
 class Arm64CodeGenVisitor extends GolampiBaseVisitor
 {
@@ -59,6 +69,11 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
     public ArmGenerator $g;
     private string $continueLabel = "";
     private string $breakLabel = "";
+    private string $returnLabel = "";
+    private array $declaredFunctions = [];
+    private string $insideFunction = "";
+    private int $framePointerOffset = 0;
+
 
     public function __construct(array $functions, public ErrorsTable $errorRepo, string $output = ""){
         $this->functions = $functions;
@@ -68,6 +83,14 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
     
     public function executeMain(): void
     {
+        // primero se visitan todas las funciones
+        foreach ($this->functions as $funcName => $funcCtx) {
+            if ($funcName === 'main') {
+                continue; // main se ejecuta al final
+            }
+            $this->visitFuncDcl($funcCtx);
+        }
+
         $mainCtx = $this->functions['main'];
 
         foreach ($mainCtx->inst() as $inst) {
@@ -225,6 +248,20 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
             $this->g->Comment("Declare variable: {$varName}");
 
             $this->visit($context->expr(0));
+
+            if ($this->insideFunction !== "") {
+                $localObject = $this->g->getFrameLocal($this->framePointerOffset);
+                $valueObject = $this->g->popObject(Register::X0);
+
+                $this->g->mov(Register::X1, $this->framePointerOffset * 16);
+                $this->g->sub(Register::X1, Register::FP, Register::X1);
+                $this->g->str(Register::X0, Register::X1);
+
+                $localObject->type = $valueObject->type;
+                $this->framePointerOffset++;
+                return;
+            }
+
             $this->g->tagObject($varName);      // nombrar el ultimo elemento de la pila
             $this->g->endInstruction();
         }
@@ -356,6 +393,20 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
         $this->g->Comment("Declare constant: {$constName}");
 
         $this->visit($context->expr());
+
+        if ($this->insideFunction !== "") {
+            $localObject = $this->g->getFrameLocal($this->framePointerOffset);
+            $valueObject = $this->g->popObject(Register::X0);
+
+            $this->g->mov(Register::X1, $this->framePointerOffset * 16);
+            $this->g->sub(Register::X1, Register::FP, Register::X1);
+            $this->g->str(Register::X0, Register::X1);
+
+            $localObject->type = $valueObject->type;
+            $this->framePointerOffset++;
+            return;
+        }
+
         $this->g->tagObject($constName);      // nombrar el ultimo elemento de la pila
         $this->g->endInstruction();
         return;
@@ -365,6 +416,20 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
     {
         if (count($context->ID()) === 1){
             $this->visit($context->expr(0));
+
+            if ($this->insideFunction !== "") {
+                $localObject = $this->g->getFrameLocal($this->framePointerOffset);
+                $valueObject = $this->g->popObject(Register::X0);
+
+                $this->g->mov(Register::X1, $this->framePointerOffset * 16);
+                $this->g->sub(Register::X1, Register::FP, Register::X1);
+                $this->g->str(Register::X0, Register::X1);
+
+                $localObject->type = $valueObject->type;
+                $this->framePointerOffset++;
+                return;
+            }
+
             $varName = $context->ID(0)->getText();
             $this->g->tagObject($varName);
         }
@@ -372,6 +437,19 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
         {
             foreach ($context->expr() as $i => $expr) {
                 $this->visit($expr);
+
+                if ($this->insideFunction !== "") {
+                    $localObject = $this->g->getFrameLocal($this->framePointerOffset);
+                    $valueObject = $this->g->popObject(Register::X0);
+
+                    $this->g->mov(Register::X1, $this->framePointerOffset * 16);
+                    $this->g->sub(Register::X1, Register::FP, Register::X1);
+                    $this->g->str(Register::X0, Register::X1);
+
+                    $localObject->type = $valueObject->type;
+                    $this->framePointerOffset++;
+                }
+
                 $varName = $context->ID($i)->getText();
                 $this->g->tagObject($varName);
             }
@@ -414,6 +492,13 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
 
             [$offset, $varObject] = $this->g->getObject($varName);
 
+            if ($this->insideFunction !== "") {
+                $this->g->mov(Register::X1, $offset * 16);
+                $this->g->sub(Register::X1, Register::FP, Register::X1);
+                $this->g->str(Register::X0, Register::X1);
+                return;
+            }
+
             $this->g->mov(Register::X1, $offset);
             $this->g->add(Register::X1, Register::SP, Register::X1);    // calcular dirección de la variable
 
@@ -454,6 +539,22 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
         $this->g->Comment("Access variable: {$varName}");
 
         [$offset, $varObject] = $this->g->getObject($varName);
+
+        if($this->insideFunction !== "")
+        {
+            // $this->g->mov(Register::X1, $varObject->offset * 16);
+            $baseOffset = 2; 
+            $physicalOffset = $offset + $baseOffset;
+
+            $this->g->mov(Register::X1, $physicalOffset * 16);
+            $this->g->sub(Register::X1, Register::FP, Register::X1);
+
+            $register = $varObject->type === StackObject::TYPE_FLOAT ? Register::S0 : Register::X0;
+
+            $this->g->ldr($register, Register::X1);
+            $this->g->push($register);
+            return;
+        }
 
         $this->g->mov(Register::X1, $offset);
         $this->g->add(Register::X1, Register::SP, Register::X1);    // calcular dirección de la variable
@@ -802,9 +903,263 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
         return;
     }
 
+    public function visitFuncDcl(FuncDclContext $context): void
+    {
+
+        $baseOffset = 2;
+        $paramsOffset = 0;
+
+        $params = [];
+        if ($context->paramList() !== null) {
+            $params = $context->paramList()->param();
+            $params = is_array($params) ? $params : [$params];
+            $paramsOffset = count($params);
+        }
+
+        $frameVisitor = new FrameVisitor($baseOffset + $paramsOffset);
+
+        foreach ($context->inst() as $dcl) {
+            $frameVisitor->visit($dcl);
+        }
+
+        $frame = $frameVisitor->frame;
+        $localOffset = $frameVisitor->localOffset;
+        $returnOffset = $frameVisitor->baseOffset;
+
+        $totalFrameSize = $baseOffset + $paramsOffset + $localOffset + $returnOffset;
+
+        $funcName = $context->ID()?->getText() ?? "";
+
+        $funcType = StackObject::TYPE_INT;
+        if ($context->returnTypeList() !== null && method_exists($context->returnTypeList(), 'type')) {
+            $typeNode = $context->returnTypeList()->type();
+            $typeText = is_array($typeNode)
+                ? (($typeNode[0] ?? null)?->getText() ?? '')
+                : ($typeNode?->getText() ?? '');
+
+            if ($typeText === 'float') {
+                $funcType = StackObject::TYPE_FLOAT;
+            } else if ($typeText === 'string') {
+                $funcType = StackObject::TYPE_STRING;
+            } else if ($typeText === 'bool') {
+                $funcType = StackObject::TYPE_BOOL;
+            } else if ($typeText === 'rune') {
+                $funcType = StackObject::TYPE_RUNE;
+            } else if (str_contains($typeText, '[')) {
+                $funcType = StackObject::TYPE_ARRAY;
+            }
+        }
+
+        $this->declaredFunctions[$funcName] = new FunctionMetadata($totalFrameSize, $funcType);
+
+        $prevInstrucions = $this->g->getInstructions();
+        $this->g->setInstructions([]);
+
+        $paramCounter = 0;
+        foreach ($params as $param) {
+            if ($param instanceof ValueParamContext) {
+                $paramTypeText = $param->type()?->getText() ?? '';
+                $paramType = StackObject::TYPE_INT;
+
+                if ($paramTypeText === 'float') {
+                    $paramType = StackObject::TYPE_FLOAT;
+                } else if ($paramTypeText === 'string') {
+                    $paramType = StackObject::TYPE_STRING;
+                } else if ($paramTypeText === 'bool') {
+                    $paramType = StackObject::TYPE_BOOL;
+                } else if ($paramTypeText === 'rune') {
+                    $paramType = StackObject::TYPE_RUNE;
+                } else if (str_contains($paramTypeText, '[')) {
+                    $paramType = StackObject::TYPE_ARRAY;
+                }
+
+                $this->g->pushObject(new StackObject(
+                    $paramType,
+                    16,
+                    $this->g->currentDepth(),
+                    $param->ID()?->getText() ?? null
+                ));
+                $paramCounter++;
+            }
+            else {
+
+            }
+        }
+
+        foreach ($frame as $element) {
+            $this->g->pushObject(new StackObject(
+                StackObject::TYPE_UNDEFINED,
+                16,
+                $this->g->currentDepth(),
+                $element->name,
+                offset: $element->offset
+            ));
+        }
+
+        $this->insideFunction = $funcName;
+        $this->framePointerOffset = 0;
+
+        $this->returnLabel = $this->g->getLabel();
+
+        $this->g->Comment("Function declaration: " . $funcName);
+        $this->g->setLabel($funcName);
+
+        foreach ($context->inst() as $dcl) {
+            $this->visit($dcl);
+        }
+
+        $this->g->setLabel($this->returnLabel);
+
+        $this->g->add(Register::X0, Register::FP, Register::XZR);
+        $this->g->ldr(Register::LR, Register::X0);
+        $this->g->br(Register::LR);
+
+        $this->g->Comment("End of function: " . $funcName);
+
+        for ($i = 0; $i < $paramsOffset + $localOffset; $i++) {
+            $this->g->popVirtualObject();
+        }
+
+        foreach ($this->g->getInstructions() as $instrucion) {
+            $this->g->addFunctionInstructions($instrucion);
+        }
+        $this->g->setInstructions($prevInstrucions);
+
+        $this->insideFunction = "";
+
+        return;
+    }
+
+    public function visitReturnStmt(ReturnStmtContext $context): void
+    {
+        $this->g->Comment("Return statement");
+        if ($context->expList() === null) {
+            $this->g->b($this->returnLabel);
+            return;
+        }
+
+        if ($this->insideFunction === "") {
+            throw new Exception("Return statement outside of function");
+        }
+
+        if (count($context->expList()->expr()) === 1) {
+            $this->visit($context->expList()->expr(0));
+            $this->g->popObject(Register::X0); // valor de retorno
+
+            $frameSize = $this->declaredFunctions[$this->insideFunction]->frameSize;
+            $returnOffset = $frameSize - 1;
+
+            $this->g->mov(Register::X1, $returnOffset * 16);
+            $this->g->sub(Register::X1, Register::FP, Register::X1); // calcular dirección de retorno
+            $this->g->str(Register::X0, Register::X1);
+            $this->g->b($this->returnLabel);
+
+            $this->g->endInstruction();
+            return;
+        }
+        // múltiples retornos
+        else{
+
+        }
+    }
+
     public function visitCallee(CalleeContext $context): void
     {
         // si es una función:
+        $idContext = $context->expr();
+        $callsContext = $context->call();
+        $callsContext = is_array($callsContext) ? $callsContext : [$callsContext];
+
+        $allFuncCalls = true;
+        foreach ($callsContext as $callNode) {
+            if (!($callNode instanceof FuncCallContext)) {
+                $allFuncCalls = false;
+                break;
+            }
+        }
+
+        if ($idContext instanceof IdContext && $allFuncCalls) {
+            $funcName = $idContext->ID()?->getText() ?? "";
+            /** @var FuncCallContext $callContext */
+            $callContext = $callsContext[0];
+
+            // TODO: Embeded functions call
+
+            $postFuncCallLabel = $this->g->getLabel();
+
+            // 1.  | RA | FP |
+            $baseOffset = 2;
+            $stackElementSize = 16;
+            $this->g->mov(Register::X0, $baseOffset * $stackElementSize);
+            $this->g->sub(Register::SP, Register::SP, Register::X0);
+
+            // 2.  | RA | FP | ...params |
+            $argCount = 0;
+            if ($callContext->argList() !== null) {
+                $this->g->Comment("Visiting function parameters");
+                $args = $callContext->argList()->arg();
+                $args = is_array($args) ? $args : [$args];
+
+                foreach ($args as $param) {
+                    $this->visit($param);
+                }
+
+                $argCount = count($args);
+            }
+
+            // 3. Calcular el valor del FP
+            // Regresar el SP al inicio del frame
+            $this->g->mov(Register::X0, $stackElementSize * ($baseOffset + $argCount));
+            $this->g->add(Register::SP, Register::SP, Register::X0);
+
+            // Calcular la posición donde se almacena el FP
+            $this->g->mov(Register::X0, $stackElementSize);
+            $this->g->sub(Register::X0, Register::SP, Register::X0);
+
+            $this->g->adr(Register::X1, $postFuncCallLabel);
+            $this->g->push(Register::X1);
+
+            $this->g->push(Register::FP);
+            $this->g->add(Register::FP, Register::X0, Register::XZR);
+
+            // Alinear el sp al final del frame
+            $frameSize = $this->declaredFunctions[$funcName]->FrameSize;
+            $this->g->mov(Register::X0, ($frameSize - 2) * $stackElementSize);
+            $this->g->sub(Register::SP, Register::SP, Register::X0);
+
+            $this->g->Comment("Calling function: " . $funcName);
+            $this->g->bl($funcName);
+            $this->g->Comment("Function call complete");
+            $this->g->setLabel($postFuncCallLabel);
+
+            // obtener el valor de retorno
+            $returnOffset = $frameSize - 1;
+            $this->g->mov(Register::X4, $returnOffset * $stackElementSize);
+            $this->g->sub(Register::X4, Register::FP, Register::X4);
+            $this->g->ldr(Register::X4, Register::X4);
+
+            // 4. Regresar el FP al contexto de ejecución anterior
+            $this->g->mov(Register::X1, $stackElementSize);
+            $this->g->sub(Register::X1, Register::FP, Register::X1);
+            $this->g->ldr(Register::FP, Register::X1);
+
+            // 5. Regresar el SP al contexto de ejecución anterior
+            $this->g->mov(Register::X0, $stackElementSize * $frameSize);
+            $this->g->add(Register::SP, Register::SP, Register::X0);
+
+            // 6. Regresar el valor de retorno
+            $this->g->push(Register::X4);
+            $this->g->pushObject(new StackObject(
+                $this->declaredFunctions[$funcName]->ReturnType,
+                8,
+                $this->g->currentDepth(),
+                null
+            ));
+
+            $this->g->Comment("End of function call: " . $funcName);
+
+            return;
+        }
         
         // Nombre del arreglo base (ej: a en a[1][1]).
         $arrayName = $context->expr()->getText();

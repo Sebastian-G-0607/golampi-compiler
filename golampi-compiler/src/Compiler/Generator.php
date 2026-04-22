@@ -13,26 +13,31 @@ class StackObject
     const TYPE_BOOL = 'Bool';
     const TYPE_RUNE = 'Rune';
     const TYPE_ARRAY = 'Array';
+    const TYPE_UNDEFINED = 'Undefined';
 
     public string $type;
     public int $length;
     public int $depth;
     public ?string $id;
     public ?array $dimensions;
+    public int $offset;
 
-    public function __construct(string $type, int $length, int $depth, ?string $id = null, ?array $dimensions = null)
+    public function __construct(string $type, int $length, int $depth, ?string $id = null, ?array $dimensions = null, int $offset = 0)
     {
         $this->type = $type;
         $this->length = $length;
         $this->depth = $depth;
         $this->id = $id;
         $this->dimensions = $dimensions;
+        $this->offset = $offset;
     }
 }
 
 class ArmGenerator
 {
     private array $instructions = [];
+
+    private array $funcInstructions = [];
 
     private StandardLibrary $stdLib;
 
@@ -70,6 +75,35 @@ class ArmGenerator
         }
 
         $this->comment($stackString);
+    }
+    
+    public function getInstructions(): array
+    {
+        return $this->instructions;
+    }
+
+    public function setInstructions(array $instructions): void
+    {
+        $this->instructions = $instructions;
+    }
+
+    public function addFunctionInstructions(string $instruction): void
+    {
+        $this->funcInstructions[] = $instruction;
+    }
+
+    public function getFrameLocal(int $index): StackObject
+    {
+        $locals = array_values(array_filter(
+            $this->stack,
+            fn (StackObject $o): bool => $o->type === 'Undefined'
+        ));
+
+        if (!isset($locals[$index])) {
+            throw new \OutOfBoundsException("Frame local index {$index} out of range");
+        }
+
+        return $locals[$index];
     }
 
     public function pushConstant(StackObject $obj, mixed $value): void
@@ -209,6 +243,12 @@ class ArmGenerator
         $this->pop($rd);
 
         return $obj;
+    }
+
+    public function popVirtualObject(): void
+    {
+        array_pop($this->stack);
+        return;
     }
 
     public function topObject(): StackObject
@@ -444,6 +484,11 @@ class ArmGenerator
         $this->instructions[] = "B {$label}";
     }
 
+    public function br(string $rs): void
+    {
+        $this->instructions[] = "BR {$rs}";
+    }
+
     public function bl(string $label): void
     {
         $this->instructions[] = "BL {$label}";
@@ -590,6 +635,11 @@ class ArmGenerator
 
         $this->endProgram();
         foreach ($this->instructions as $instruction) {
+            $sb .= $instruction . "\n";
+        }
+
+        $sb .= "\n// Function definitions\n";
+        foreach ($this->funcInstructions as $instruction) {
             $sb .= $instruction . "\n";
         }
 
