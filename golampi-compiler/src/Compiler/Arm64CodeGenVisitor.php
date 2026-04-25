@@ -1079,7 +1079,7 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
 
         $funcName = $context->ID()?->getText() ?? "";
 
-        $funcType = StackObject::TYPE_INT;
+        $funcType = StackObject::TYPE_VOID;
         if ($context->returnTypeList() !== null) {
             $typeNode = $context->returnTypeList()->type();
             $typeText = is_array($typeNode)
@@ -1088,6 +1088,8 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
 
             if ($typeText === 'float') {
                 $funcType = StackObject::TYPE_FLOAT;
+            } else if ($typeText === 'int') {
+                $funcType = StackObject::TYPE_INT;
             } else if ($typeText === 'string') {
                 $funcType = StackObject::TYPE_STRING;
             } else if ($typeText === 'bool') {
@@ -1233,6 +1235,11 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
             /** @var FuncCallContext $callContext */
             $callContext = $callsContext[0];
 
+            // si no existe la función en el mapa de funciones declaradas
+            if (!isset($this->declaredFunctions[$funcName])) {
+                throw new Exception("Function {$funcName} not declared");
+            }
+
             // TODO: Embeded functions call
 
             $postFuncCallLabel = $this->g->getLabel();
@@ -1304,14 +1311,16 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
             $this->g->mov(Register::X0, $stackElementSize * $frameSize);
             $this->g->add(Register::SP, Register::SP, Register::X0);
 
-            // 6. Regresar el valor de retorno
-            $this->g->push(Register::X4);
-            $this->g->pushObject(new StackObject(
-                $this->declaredFunctions[$funcName]->ReturnType,
-                16,
-                $this->g->currentDepth(),
-                null
-            ));
+            // 6. Regresar el valor de retorno, si no es void
+            if ($this->declaredFunctions[$funcName]->ReturnType !== StackObject::TYPE_VOID) {
+                $this->g->push(Register::X4);
+                $this->g->pushObject(new StackObject(
+                    $this->declaredFunctions[$funcName]->ReturnType,
+                    16,
+                    $this->g->currentDepth(),
+                    null
+                ));                
+            }
 
             $this->g->Comment("End of function call: " . $funcName);
 

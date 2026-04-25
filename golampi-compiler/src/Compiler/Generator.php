@@ -13,6 +13,7 @@ class StackObject
     const TYPE_BOOL = 'Bool';
     const TYPE_RUNE = 'Rune';
     const TYPE_ARRAY = 'Array';
+    const TYPE_VOID = 'Void';
     const TYPE_UNDEFINED = 'Undefined';
 
     public string $type;
