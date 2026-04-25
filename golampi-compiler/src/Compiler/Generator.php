@@ -424,15 +424,20 @@ class ArmGenerator
     }
 
     public function mov(string $rd, string|int $value): void
-{
-    if (is_int($value)) {
-        $this->instructions[] = "MOV {$rd}, #{$value}";
-    } else if (is_string($value)) {
-        $this->instructions[] = "MOV {$rd}, {$value}";
-    } else {
-        throw new \Exception("Invalid value type for MOV instruction");
+    {
+        if (is_int($value)) {
+            $this->instructions[] = "MOV {$rd}, #{$value}";
+        } else if (is_string($value)) {
+            $this->instructions[] = "MOV {$rd}, {$value}";
+        } else {
+            throw new \Exception("Invalid value type for MOV instruction");
+        }
     }
-}
+
+    public function eor(string $rd, string $rs1, string $rs2): void
+    {
+        $this->instructions[] = "EOR {$rd}, {$rs1}, {$rs2}";
+    }
 
     public function push(string $rs): void
     {
