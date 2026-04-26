@@ -30,6 +30,38 @@ class StandardLibrary
             if (!in_array('false_str', $this->usedSymbols)) {
                 $this->usedSymbols[] = 'false_str';
             }
+        } elseif ($function === 'now') {
+            if (!in_array('dash_char', $this->usedSymbols)) {
+                $this->usedSymbols[] = 'dash_char';
+            }
+            if (!in_array('colon_char', $this->usedSymbols)) {
+                $this->usedSymbols[] = 'colon_char';
+            }
+            if (!in_array('space_char', $this->usedSymbols)) {
+                $this->usedSymbols[] = 'space_char';
+            }
+            if (!in_array('days_in_month', $this->usedSymbols)) {
+                $this->usedSymbols[] = 'days_in_month';
+            }
+        } elseif ($function === 'typeOf') {
+            if (!in_array('type_Int_str', $this->usedSymbols)) {
+                $this->usedSymbols[] = 'type_Int_str';
+            }
+            if (!in_array('type_Float_str', $this->usedSymbols)) {
+                $this->usedSymbols[] = 'type_Float_str';
+            }
+            if (!in_array('type_String_str', $this->usedSymbols)) {
+                $this->usedSymbols[] = 'type_String_str';
+            }
+            if (!in_array('type_Bool_str', $this->usedSymbols)) {
+                $this->usedSymbols[] = 'type_Bool_str';
+            }
+            if (!in_array('type_Rune_str', $this->usedSymbols)) {
+                $this->usedSymbols[] = 'type_Rune_str';
+            }
+            if (!in_array('type_Array_str', $this->usedSymbols)) {
+                $this->usedSymbols[] = 'type_Array_str';
+            }
         }
     }
 
@@ -435,7 +467,243 @@ exit_bool:
     ldp x29, x30, [sp], #16
     ret
     ',
-    ];
+    'string_len' => '
+string_len:
+    // x0 = puntero al string
+    mov x1, #0              // contador de longitud
+.Llen_loop:
+    ldrb w2, [x0, x1]       // cargar byte del string
+    cbz w2, .Llen_done      // si es 0 (null), terminar
+    add x1, x1, #1
+    b .Llen_loop
+.Llen_done:
+    mov x0, x1              // retornar longitud en x0
+    ret
+    ',
+
+        'substr' => '
+substr:
+    // x0 = string address, x1 = start index, x2 = length
+    stp x29, x30, [sp, #-16]!
+    stp x19, x20, [sp, #-16]!
+
+    mov x19, x10            // x19 = dirección base del nuevo string en el heap
+    add x0, x0, x1          // avanzar puntero fuente hasta el start_index
+
+.Lsubstr_loop:
+    cbz x2, .Lsubstr_done   // Si length == 0, terminamos
+    ldrb w20, [x0]          // Leer caracter original
+    cbz w20, .Lsubstr_done  // Prevención: Si el string original terminó antes, salir
+
+    strb w20, [x10]         // Guardar en el heap
+    add x10, x10, #1        // Avanzar puntero del heap
+    add x0, x0, #1          // Avanzar puntero fuente
+    sub x2, x2, #1          // length--
+    b .Lsubstr_loop
+
+.Lsubstr_done:
+    mov w20, #0             // Null-terminator
+    strb w20, [x10]
+    add x10, x10, #1        // Consolidar espacio en heap
+
+    mov x0, x19             // Retornar la base del nuevo string
+    
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+    ',
+
+        'now' => '
+now:
+    stp x29, x30, [sp, #-16]!
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    stp x25, x26, [sp, #-16]!
+    stp x27, x28, [sp, #-16]!
+
+    // 1. Syscall 113: clock_gettime(CLOCK_REALTIME, &timespec)
+    sub sp, sp, #16
+    mov x0, #0              // CLOCK_REALTIME
+    mov x1, sp              // Puntero a la estructura en la pila
+    mov w8, #113
+    svc #0
+    ldr x19, [sp]           // x19 = Segundos desde 1970
+    add sp, sp, #16
+
+    // 2. Calcular Días y Tiempo restante
+    mov x0, #86400
+    udiv x20, x19, x0       // x20 = Días totales
+    msub x21, x20, x0, x19  // x21 = Segundos restantes hoy
+
+    // 3. Calcular Horas, Minutos, Segundos
+    mov x0, #3600
+    udiv x22, x21, x0       // x22 = HH
+    msub x21, x22, x0, x21
+    mov x0, #60
+    udiv x23, x21, x0       // x23 = MM
+    msub x24, x23, x0, x21  // x24 = SS
+
+    // 4. Calcular Año (Iterativo)
+    mov x25, #1970          // x25 = Año
+.Lyear_loop:
+    // Determinar si x25 es bisiesto (simplificado para fechas estándar)
+    mov x0, #4
+    udiv x1, x25, x0
+    msub x2, x1, x0, x25
+    cbnz x2, .Lnot_leap
+    mov x0, #100
+    udiv x1, x25, x0
+    msub x2, x1, x0, x25
+    cbz x2, .Lcheck_400
+    b .Lis_leap
+.Lcheck_400:
+    mov x0, #400
+    udiv x1, x25, x0
+    msub x2, x1, x0, x25
+    cbnz x2, .Lnot_leap
+.Lis_leap:
+    mov x26, #366
+    b .Lcheck_year
+.Lnot_leap:
+    mov x26, #365
+.Lcheck_year:
+    cmp x20, x26
+    blt .Lyear_done
+    sub x20, x20, x26
+    add x25, x25, #1
+    b .Lyear_loop
+.Lyear_done:
+    
+    // Guardar flag de bisiesto del año actual en x26 (1=si, 0=no)
+    cmp x26, #366
+    cset x26, eq
+
+    // 5. Calcular Mes (Iterativo)
+    mov x27, #1             // x27 = Mes (1-12)
+    adr x28, days_in_month
+.Lmonth_loop:
+    sub x0, x27, #1
+    ldrb w29, [x28, x0]     // Días del mes actual
+    // Si es Febrero y es bisiesto, ajustar a 29
+    cmp x27, #2
+    bne .Lcheck_month
+    cmp x26, #1
+    bne .Lcheck_month
+    mov w29, #29
+.Lcheck_month:
+    cmp x20, x29
+    blt .Lmonth_done
+    sub x20, x20, x29
+    add x27, x27, #1
+    b .Lmonth_loop
+.Lmonth_done:
+    add x20, x20, #1        // x20 = Día del mes (1-31)
+
+    // 6. IMPRIMIR FORMATO YYYY-MM-DD HH:MM:SS
+    // Imprimir Año
+    mov x0, x25
+    bl print_integer
+    mov x0, #1
+    adr x1, dash_char
+    mov x2, #1
+    mov w8, #64
+    svc #0
+    
+    // Imprimir Mes
+    cmp x27, #10
+    bge .Lprint_M
+    adr x1, zero_char
+    mov x0, #1
+    mov x2, #1
+    mov w8, #64
+    svc #0
+.Lprint_M:
+    mov x0, x27
+    bl print_integer
+    
+    mov x0, #1
+    adr x1, dash_char
+    mov x2, #1
+    mov w8, #64
+    svc #0
+
+    // Imprimir Día
+    cmp x20, #10
+    bge .Lprint_D
+    adr x1, zero_char
+    mov x0, #1
+    mov x2, #1
+    mov w8, #64
+    svc #0
+.Lprint_D:
+    mov x0, x20
+    bl print_integer
+
+    mov x0, #1
+    adr x1, space_char
+    mov x2, #1
+    mov w8, #64
+    svc #0
+
+    // Imprimir Hora
+    cmp x22, #10
+    bge .Lprint_HH
+    adr x1, zero_char
+    mov x0, #1
+    mov x2, #1
+    mov w8, #64
+    svc #0
+.Lprint_HH:
+    mov x0, x22
+    bl print_integer
+
+    mov x0, #1
+    adr x1, colon_char
+    mov x2, #1
+    mov w8, #64
+    svc #0
+
+    // Imprimir Minutos
+    cmp x23, #10
+    bge .Lprint_Min
+    adr x1, zero_char
+    mov x0, #1
+    mov x2, #1
+    mov w8, #64
+    svc #0
+.Lprint_Min:
+    mov x0, x23
+    bl print_integer
+
+    mov x0, #1
+    adr x1, colon_char
+    mov x2, #1
+    mov w8, #64
+    svc #0
+
+    // Imprimir Segundos
+    cmp x24, #10
+    bge .Lprint_SS
+    adr x1, zero_char
+    mov x0, #1
+    mov x2, #1
+    mov w8, #64
+    svc #0
+.Lprint_SS:
+    mov x0, x24
+    bl print_integer
+
+    // Fin
+    ldp x27, x28, [sp], #16
+    ldp x25, x26, [sp], #16
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+    ',
+];
 
     private const SYMBOLS = [
         'minus_sign' => 'minus_sign: .ascii "-"',
@@ -443,5 +711,15 @@ exit_bool:
         'zero_char' => 'zero_char: .ascii "0"',
         'true_str' => 'true_str: .ascii "true"',
         'false_str' => 'false_str: .ascii "false"',
+        'dash_char' => 'dash_char: .ascii "-"',
+        'colon_char' => 'colon_char: .ascii ":"',
+        'space_char' => 'space_char: .ascii " "',
+        'days_in_month' => 'days_in_month: .byte 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31',
+        'type_Int_str' => 'type_Int_str: .string "Int"',
+        'type_Float_str' => 'type_Float_str: .string "Float"',
+        'type_String_str' => 'type_String_str: .string "String"',
+        'type_Bool_str' => 'type_Bool_str: .string "Bool"',
+        'type_Rune_str' => 'type_Rune_str: .string "Rune"',
+        'type_Array_str' => 'type_Array_str: .string "Array"',
     ];
 }

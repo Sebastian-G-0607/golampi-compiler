@@ -17,13 +17,23 @@ class StackObject
     const TYPE_UNDEFINED = 'Undefined';
 
     public string $type;
+    public string $innerType = StackObject::TYPE_UNDEFINED;     // indica el tipo de los elementos del array
     public int $length;
     public int $depth;
     public ?string $id;
     public ?array $dimensions;
     public int $offset;
+    public bool $isReference;
 
-    public function __construct(string $type, int $length, int $depth, ?string $id = null, ?array $dimensions = null, int $offset = 0)
+    public function __construct(
+        string $type,
+        int $length,
+        int $depth,
+        ?string $id = null,
+        ?array $dimensions = null,
+        int $offset = 0,
+        bool $isReference = false
+    )
     {
         $this->type = $type;
         $this->length = $length;
@@ -31,6 +41,7 @@ class StackObject
         $this->id = $id;
         $this->dimensions = $dimensions;
         $this->offset = $offset;
+        $this->isReference = $isReference;
     }
 }
 
@@ -66,6 +77,11 @@ class ArmGenerator
     public function pushObject(StackObject $obj): void
     {
         $this->stack[] = $obj;
+    }
+
+    public function stackSize(): int
+    {
+        return count($this->stack);
     }
 
     public function commentStack(): void
@@ -165,72 +181,45 @@ class ArmGenerator
             
             case StackObject::TYPE_ARRAY:
                 $array = $value;
-                $arrayLength = count($array);
-                
-                $obj->length = $arrayLength * 16;   // cada elemento del array ocupa 16 bytes en la pila virtual
+                if (count($array) === 0) return;
 
                 $element = $array[0];
                 
-                // guardar el primer elemento en el stack y nombrarlo
+                // Guardar el primer elemento físicamente
                 if (is_int($element)) {
                     $elementObj = $this->intObject();
-                    $this->pushConstant($elementObj, $element);
-                    $this->tagObject($obj->id);
-                    $this->setTopArrayDimensions($obj->dimensions);
-
-                    // recorrer el resto de elementos del array y guardarlos en el stack
-                    for ($i = 1; $i < count($array); $i++) {
-                        $element = $array[$i];
-                        $elementObj = $this->intObject();
-                        $this->pushConstant($elementObj, $element);
-                    }
-                    return;
-
                 } elseif (is_float($element)) {
                     $elementObj = $this->floatObject();
-                    $this->pushConstant($elementObj, $element);
-                    $this->tagObject($obj->id);
-                    $this->setTopArrayDimensions($obj->dimensions);
-
-                    // recorrer el resto de elementos del array y guardarlos en el stack
-                    for ($i = 1; $i < count($array); $i++) {
-                        $element = $array[$i];
-                        $elementObj = $this->floatObject();
-                        $this->pushConstant($elementObj, $element);
-                    }
-                    return;
-
                 } elseif (is_string($element)) {
                     $elementObj = $this->stringObject();
-                    $this->pushConstant($elementObj, $element);
-                    $this->tagObject($obj->id);
-                    $this->setTopArrayDimensions($obj->dimensions);
-
-                    // recorrer el resto de elementos del array y guardarlos en el stack
-                    for ($i = 1; $i < count($array); $i++) {
-                        $element = $array[$i];
-                        $elementObj = $this->stringObject();
-                        $this->pushConstant($elementObj, $element);
-                    }
-                    return;
-
                 } elseif (is_bool($element)) {
                     $elementObj = $this->boolObject();
-                    $this->pushConstant($elementObj, $element);
-                    $this->tagObject($obj->id);
-                    $this->setTopArrayDimensions($obj->dimensions);
-
-                    // recorrer el resto de elementos del array y guardarlos en el stack
-                    for ($i = 1; $i < count($array); $i++) {
-                        $element = $array[$i];
-                        $elementObj = $this->boolObject();
-                        $this->pushConstant($elementObj, $element);
-                    }
-                    return;
-
                 } else {
-                    throw new \Exception("Unsupported array element type: " . gettype($element));
+                    throw new \Exception("Unsupported array element type");
                 }
+                $this->pushConstant($elementObj, $element);
+
+                $top = end($this->stack);
+                $top->id = $obj->id;
+                $top->type = StackObject::TYPE_ARRAY;
+                $top->innerType = $obj->innerType;
+                $top->dimensions = $obj->dimensions;
+
+                // Recorrer el resto de elementos y guardarlos
+                for ($i = 1; $i < count($array); $i++) {
+                    $element = $array[$i];
+                    if (is_int($element)) {
+                        $elementObj = $this->intObject();
+                    } elseif (is_float($element)) {
+                        $elementObj = $this->floatObject();
+                    } elseif (is_string($element)) {
+                        $elementObj = $this->stringObject();
+                    } elseif (is_bool($element)) {
+                        $elementObj = $this->boolObject();
+                    }
+                    $this->pushConstant($elementObj, $element);
+                }
+                return;
         }
 
         $this->pushObject($obj);
@@ -289,7 +278,17 @@ class ArmGenerator
 
     public function cloneObject(StackObject $obj): StackObject
     {
-        return new StackObject($obj->type, $obj->length, $obj->depth, $obj->id, $obj->dimensions);
+        $newObject = new StackObject(
+            $obj->type, 
+            $obj->length, 
+            $obj->depth,
+            $obj->id,
+            $obj->dimensions,
+            $obj->offset,
+            $obj->isReference
+        );
+        $newObject->innerType = $obj->innerType;
+        return $newObject;
     }
 
     private function setTopArrayDimensions(?array $dimensions): void

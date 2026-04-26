@@ -7,6 +7,8 @@ use Context\VarDclContext;
 use Context\WhileStmtContext;
 use Context\ShortVarDclContext;
 use Context\ConstDclContext;
+use Context\SwitchStmtContext;
+use Context\InfiniteForStmtContext;
 
 class FrameElement
 {
@@ -132,4 +134,31 @@ class FrameVisitor extends GolampiBaseVisitor
 
 		return null;
 	}
+
+	public function visitSwitchStmt(SwitchStmtContext $context): null
+    {
+        // Visitar las instrucciones dentro de cada 'case'
+        foreach ($context->case() as $caseContext) {
+            foreach ($caseContext->inst() as $inst) {
+                $this->visit($inst);
+            }
+        }
+
+        // Visitar las instrucciones del bloque 'default'
+        foreach ($context->inst() as $inst) {
+            $this->visit($inst);
+        }
+
+        return null;
+    }
+
+    public function visitInfiniteForStmt(InfiniteForStmtContext $context): null
+    {
+        // Visitar las instrucciones dentro del bucle infinito
+        foreach ($context->inst() as $inst) {
+            $this->visit($inst);
+        }
+
+        return null;
+    }
 }

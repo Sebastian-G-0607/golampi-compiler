@@ -51,15 +51,18 @@ use Context\ValueParamContext;
 use Context\RefParamContext;
 use Context\PostIncContext;
 use Context\PostDecContext;
+
 class FunctionMetadata
 {
     public int $FrameSize;
-    public string $ReturnType;
+    public array $ReturnTypes;
+    public array $ParamByReference;
 
-    public function __construct(int $frameSize, string $returnType)
+    public function __construct(int $frameSize, array $returnTypes = [], array $paramByReference = [])
     {
         $this->FrameSize = $frameSize;
-        $this->ReturnType = $returnType;
+        $this->ReturnTypes = $returnTypes;
+        $this->ParamByReference = $paramByReference;
     }
 }
 
@@ -74,12 +77,35 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
     private array $declaredFunctions = [];
     private string $insideFunction = "";
     private int $framePointerOffset = 0;
+    private int $callerAddressAdjustmentBytes = 0;
 
 
     public function __construct(array $functions, public ErrorsTable $errorRepo, string $output = ""){
         $this->functions = $functions;
         $this->output = $output;
         $this->g = new ArmGenerator();
+    }
+
+    private function getFunctionSlotAddress(StackObject $varObject, string $targetRegister = Register::X1): void
+    {
+        $this->g->mov($targetRegister, $varObject->offset * 16);
+        $this->g->sub($targetRegister, Register::FP, $targetRegister);
+    }
+
+    private function getFunctionValueAddress(StackObject $varObject, string $targetRegister = Register::X1): void
+    {
+        $this->getFunctionSlotAddress($varObject, $targetRegister);
+
+        if ($varObject->isReference) {
+            $this->g->ldr($targetRegister, $targetRegister);
+        }
+    }
+
+    private function getCallerValueAddressFromOffset(int $dynamicOffset, string $targetRegister = Register::X1): void
+    {
+        $effectiveOffset = $dynamicOffset + $this->callerAddressAdjustmentBytes;
+        $this->g->mov($targetRegister, $effectiveOffset);
+        $this->g->add($targetRegister, Register::SP, $targetRegister);
     }
     
     public function executeMain(): void
@@ -157,8 +183,13 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
 
     public function visitExprStmt(ExprStmtContext $context): void
     {
+        $stackBefore = $this->g->stackSize();
         $this->visit($context->expr());
-        $this->g->popObject(Register::X0);          // limpiar resultado de la expresión
+
+        // Solo limpiar si la expresión dejó un valor en el stack virtual.
+        if ($this->g->stackSize() > $stackBefore) {
+            $this->g->popObject(Register::X0);
+        }
         return;
     }
 
@@ -191,36 +222,32 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
 
     public function visitPrintlnStmt(PrintlnStmtContext $ctx): void
     {
-        // Evaluar argumentos
-        // $this->visit($ctx->argList(0));
-
-        // $var = $this->g->popObject(Register::X0);
-
-        // $this->g->printInteger(Register::X0);
-
-        // $args = $ctx->argList();
         foreach ($ctx->argList()->arg() as $arg) {
             $this->visit($arg);
 
-            $var = $this->g->popObject(Register::X0);
+            $varType = $this->g->topObject()->type;
+            
+            // Asignar el registro de destino correcto
+            $targetReg = ($varType === StackObject::TYPE_FLOAT) ? Register::S0 : Register::X0;
+            
+            $var = $this->g->popObject($targetReg);
 
             $this->g->Comment("Print argument: " . ($var->id ?? 'literal') . " of type " . $var->type);
             
-            // comprobacion de tipos
             if ($var->type === StackObject::TYPE_INT) {
-                $this->g->printInteger(Register::X0);
+                $this->g->printInteger($targetReg);
             } else if ($var->type === StackObject::TYPE_STRING) {
-                $this->g->printString(Register::X0);
+                $this->g->printString($targetReg);
             } else if ($var->type === StackObject::TYPE_FLOAT) {
                 $this->g->printFloat();
             } else if ($var->type === StackObject::TYPE_BOOL) {
-                $this->g->printBool(Register::X0);
+                $this->g->printBool($targetReg);
             } else if ($var->type === StackObject::TYPE_RUNE) {
-                $this->g->printInteger(Register::X0);
+                $this->g->printInteger($targetReg);
             } else {
-                // para otros tipos, imprimir su representación entera (por ejemplo, la dirección en memoria)
-                $this->g->printInteger(Register::X0);
+                $this->g->printInteger($targetReg);
             }
+            
             $this->g->whiteSpace();
         }
 
@@ -236,26 +263,30 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
             if ($type instanceof ArrayTypeAltContext) {
                 $arrayDimensions = $this->extractArrayDimensions($type);
 
-                // si el tipo es string
-                if ($type->primitive()->getText() === 'string')
-                {
-                    $array = $this->visit($context->expr(0));
-                    $arrayObject = $this->g->arrayObject();
-                    $arrayObject->id = $context->ID(0)->getText();
-                    $arrayObject->dimensions = $arrayDimensions;
-                    $this->g->pushConstant($arrayObject, $array);
+                // si no viene expresion de inicialización, se asigna un array con valores por defecto
+                if ($context->expr(0) === null) {
+                    $this->defaultValueForType($type, $context->ID(0)->getText());
+                    $this->g->endInstruction();
                     return;
                 }
-                // visitar el arreglo
-                else
-                {
-                    $array = $this->visit($context->expr(0));
-                    $arrayObject = $this->g->arrayObject();
-                    $arrayObject->id = $context->ID(0)->getText();
-                    $arrayObject->dimensions = $arrayDimensions;
-                    $this->g->pushConstant($arrayObject, $array);
-                    return;
-                }
+
+                $array = $this->visit($context->expr(0));
+                $arrayObject = $this->g->arrayObject();
+                $arrayObject->id = $context->ID(0)->getText();
+                $arrayObject->dimensions = $arrayDimensions;
+
+                $primitiveStr = $this->getPrimitiveTypeName($type);
+                $arrayObject->innerType = $primitiveStr !== null ? match ($primitiveStr) {
+                    'int' => StackObject::TYPE_INT,
+                    'float' => StackObject::TYPE_FLOAT,
+                    'bool' => StackObject::TYPE_BOOL,
+                    'string' => StackObject::TYPE_STRING,
+                    'rune' => StackObject::TYPE_RUNE,
+                    default => StackObject::TYPE_UNDEFINED,
+                } : StackObject::TYPE_UNDEFINED;
+
+                $this->g->pushConstant($arrayObject, $array);
+                return;
             }
 
             $varName = $context->ID(0)->getText();
@@ -269,7 +300,7 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
                     $localObject = $this->g->getFrameLocal($this->framePointerOffset);
                     $valueObject = $this->g->popObject(Register::X0);
 
-                    $this->g->mov(Register::X1, $this->framePointerOffset * 16);
+                    $this->g->mov(Register::X1, $localObject->offset * 16);
                     $this->g->sub(Register::X1, Register::FP, Register::X1);
                     $this->g->str(Register::X0, Register::X1);
 
@@ -289,41 +320,38 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
             $this->visit($context->expr(0));
 
             if ($this->insideFunction !== "") {
-                $localObject = $this->g->getFrameLocal($this->framePointerOffset);
+                [$_, $localObject] = $this->g->getObject($varName);
                 $valueObject = $this->g->popObject(Register::X0);
 
-                $this->g->mov(Register::X1, $this->framePointerOffset * 16);
+                $this->g->mov(Register::X1, $localObject->offset * 16);
                 $this->g->sub(Register::X1, Register::FP, Register::X1);
                 $this->g->str(Register::X0, Register::X1);
 
                 $localObject->type = $valueObject->type;
-                $this->framePointerOffset++;
+                $localObject->dimensions = $valueObject->dimensions;
                 return;
             }
-
             $this->g->tagObject($varName);      // nombrar el ultimo elemento de la pila
             $this->g->endInstruction();
         }
         else
         {
             foreach ($context->expr() as $i => $expr) {
+                $varName = $context->ID($i)->getText();
                 $this->g->Comment("Declare variable: {$varName}");
                 $this->visit($expr);
 
                 if ($this->insideFunction !== "") {
-                    $localObject = $this->g->getFrameLocal($this->framePointerOffset);
+                    [$_, $localObject] = $this->g->getObject($varName);
                     $valueObject = $this->g->popObject(Register::X0);
 
-                    $this->g->mov(Register::X1, $this->framePointerOffset * 16);
+                    $this->g->mov(Register::X1, $localObject->offset * 16);
                     $this->g->sub(Register::X1, Register::FP, Register::X1);
                     $this->g->str(Register::X0, Register::X1);
 
                     $localObject->type = $valueObject->type;
-                    $this->framePointerOffset++;
                     return;
                 }
-
-                $varName = $context->ID($i)->getText();
                 $this->g->tagObject($varName);
             }
         }
@@ -513,68 +541,122 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
         $this->visit($context->expr());
 
         if ($this->insideFunction !== "") {
-            $localObject = $this->g->getFrameLocal($this->framePointerOffset);
+            [$_, $localObject] = $this->g->getObject($constName);
             $valueObject = $this->g->popObject(Register::X0);
 
-            $this->g->mov(Register::X1, $this->framePointerOffset * 16);
+            $this->g->mov(Register::X1, $localObject->offset * 16);
             $this->g->sub(Register::X1, Register::FP, Register::X1);
             $this->g->str(Register::X0, Register::X1);
 
             $localObject->type = $valueObject->type;
-            $this->framePointerOffset++;
             return;
         }
 
-        $this->g->tagObject($constName);      // nombrar el ultimo elemento de la pila
+        $this->g->tagObject($constName);
         $this->g->endInstruction();
         return;
     }
-
-    public function visitShortVarDcl(ShortVarDclContext $context):void
+    public function visitShortVarDcl(ShortVarDclContext $context): void
     {
-        if (count($context->ID()) === 1){
-            $this->visit($context->expr(0));
+        $ids = $context->ID();
+        $ids = is_array($ids) ? $ids : [$ids];
+        $numIds = count($ids);
 
-            if ($this->insideFunction !== "") {
-                $localObject = $this->g->getFrameLocal($this->framePointerOffset);
-                $valueObject = $this->g->popObject(Register::X0);
+        $exprs = $context->expr();
+        $exprs = is_array($exprs) ? $exprs : [$exprs];
+        $numExprs = count($exprs);
 
-                $this->g->mov(Register::X1, $this->framePointerOffset * 16);
-                $this->g->sub(Register::X1, Register::FP, Register::X1);
-                $this->g->str(Register::X0, Register::X1);
+        $this->g->Comment("Short Variable Declaration (:=)");
 
-                $localObject->type = $valueObject->type;
-                $this->framePointerOffset++;
-                return;
+        if ($numIds > 1 && $numExprs === 1) {
+            $this->visit($exprs[0]); 
+
+            $returnedObjects = [];
+            for ($i = 0; $i < $numIds; $i++) {
+                $returnedObjects[] = $this->g->popObject(Register::X0);
+                
+                $regTemp = "x" . (19 + $i);
+                $this->g->mov($regTemp, Register::X0);
             }
+            
+            for ($i = 0; $i < $numIds; $i++) {
+                $idIndex = $i; 
+                $objIndex = ($numIds - 1) - $i; 
+                
+                $varName = $ids[$idIndex]->getText();
+                $currentObj = $returnedObjects[$objIndex];
+                $regTemp = "x" . (19 + $objIndex);
 
-            $varName = $context->ID(0)->getText();
-            $this->g->tagObject($varName);
-        }
-        else
-        {
-            foreach ($context->expr() as $i => $expr) {
+                if ($this->insideFunction !== "") {
+                    [$_, $localObject] = $this->g->getObject($varName);
+                    
+                    $this->g->mov(Register::X1, $localObject->offset * 16);
+                    $this->g->sub(Register::X1, Register::FP, Register::X1);
+                    $this->g->str($regTemp, Register::X1);
+
+                    $localObject->type = $currentObj->type;
+                } else {
+                    $this->g->push($regTemp);
+                    $this->g->pushObject($currentObj);
+                    $this->g->tagObject($varName);
+                }
+            }
+        } 
+        else {
+            foreach ($exprs as $i => $expr) {
+                $varName = $ids[$i]->getText();
+                
+                if ($expr instanceof ArrayExprContext) {
+                    $arrayLiteralCtx = $expr->arrayExp();
+                    $typeCtx = $arrayLiteralCtx->type();
+                    
+                    $arrayDimensions = [];
+                    if ($typeCtx instanceof ArrayTypeAltContext) {
+                        $arrayDimensions = $this->extractArrayDimensions($typeCtx);
+                    }
+
+                    // Se evalúa el arreglo
+                    $array = $this->visit($expr);
+                    
+                    // Configuración del objeto en el stack virtual
+                    $arrayObject = $this->g->arrayObject();
+                    $arrayObject->id = $varName;
+                    $arrayObject->dimensions = $arrayDimensions;
+
+                    $primitiveStr = $this->getPrimitiveTypeName($typeCtx);
+                    
+                    // se asigna el tipo interno del array dependiendo del tipo primitivo declarado
+                    $arrayObject->innerType = $primitiveStr !== null ? match ($primitiveStr) {
+                        'int' => StackObject::TYPE_INT,
+                        'float' => StackObject::TYPE_FLOAT,
+                        'bool' => StackObject::TYPE_BOOL,
+                        'string' => StackObject::TYPE_STRING,
+                        'rune' => StackObject::TYPE_RUNE,
+                        default => StackObject::TYPE_UNDEFINED,
+                    } : StackObject::TYPE_UNDEFINED;
+                    
+                    $this->g->pushConstant($arrayObject, $array);
+                    continue;
+                }
+
                 $this->visit($expr);
 
                 if ($this->insideFunction !== "") {
-                    $localObject = $this->g->getFrameLocal($this->framePointerOffset);
+                    [$_, $localObject] = $this->g->getObject($varName);
                     $valueObject = $this->g->popObject(Register::X0);
 
-                    $this->g->mov(Register::X1, $this->framePointerOffset * 16);
+                    $this->g->mov(Register::X1, $localObject->offset * 16);
                     $this->g->sub(Register::X1, Register::FP, Register::X1);
                     $this->g->str(Register::X0, Register::X1);
 
                     $localObject->type = $valueObject->type;
-                    $this->framePointerOffset++;
+                } else {
+                    $this->g->tagObject($varName);
                 }
-
-                $varName = $context->ID($i)->getText();
-                $this->g->tagObject($varName);
             }
         }
-        
+        $this->g->endInstruction();
     }
-
     private function parseArrayLiteralValue(string $rawValue, string $type): mixed
     {
         switch ($type) {
@@ -598,55 +680,140 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
 
     public function visitAssign(AssignContext $context): void
     {
-        $varName = $context->expr(0);
+        $lhsContext = $context->expr(0);
+        $asgnOp = $context->asgnOp()->getText();
+
+        $this->g->Comment("Assignment");
+
+        $this->visit($context->expr(1));
         
-        if ($varName instanceof IdContext) {
-            $varName = $varName->getText();
+        // Obtener el registro adecuado dependiendo si es Float o Int/String/Bool
+        $lastValueType = $this->g->topObject()->type;
+        $rhsRegister = ($lastValueType === StackObject::TYPE_FLOAT) ? Register::S0 : Register::X0;
+        
+        // Extraer el valor a asignar
+        $lastValue = $this->g->popObject($rhsRegister);
 
+        if ($lhsContext instanceof IdContext) {
+            $varName = $lhsContext->getText();
             $this->g->Comment("Assign to variable: {$varName}");
-
-            $this->visit($context->expr(1));
-            $lastValue = $this->g->popObject(Register::X0);             // obtener valor a asignar
 
             [$offset, $varObject] = $this->g->getObject($varName);
 
             if ($this->insideFunction !== "") {
-                $this->g->mov(Register::X1, $offset * 16);
-                $this->g->sub(Register::X1, Register::FP, Register::X1);
-                $this->g->str(Register::X0, Register::X1);
-                return;
+                $this->getFunctionValueAddress($varObject, Register::X1);
+            } else {
+                $this->getCallerValueAddressFromOffset($offset, Register::X1);
             }
 
-            $this->g->mov(Register::X1, $offset);
-            $this->g->add(Register::X1, Register::SP, Register::X1);    // calcular dirección de la variable
-
-            // mover a x2 el valor actual de la variable para operaciones compuestas
-            $this->g->ldr(Register::X2, Register::X1);
-
-            switch ($context->asgnOp()->getText())
-            {
-                case '+=':
-                    $this->g->add(Register::X0, Register::X2, Register::X0);
-                    break;
-                case '-=':
-                    $this->g->sub(Register::X0, Register::X2, Register::X0);
-                    break;
-                case '*=':
-                    $this->g->mul(Register::X0, Register::X2, Register::X0);
-                    break;
-                case '/=':
-                    $this->g->sdiv(Register::X0, Register::X2, Register::X0);
-                    break;
+            if ($asgnOp !== '=') {
+                $lhsRegister = ($varObject->type === StackObject::TYPE_FLOAT) ? Register::S1 : Register::X2;
+                $this->g->ldr($lhsRegister, Register::X1);
+                
+                if ($varObject->type === StackObject::TYPE_FLOAT) {
+                    switch ($asgnOp) {
+                        case '+=': $this->g->fadd(Register::S0, Register::S1, Register::S0); break;
+                        case '-=': $this->g->fsub(Register::S0, Register::S1, Register::S0); break;
+                        case '*=': $this->g->fmul(Register::S0, Register::S1, Register::S0); break;
+                        case '/=': $this->g->fdiv(Register::S0, Register::S1, Register::S0); break;
+                    }
+                } else {
+                    switch ($asgnOp) {
+                        case '+=': $this->g->add(Register::X0, Register::X2, Register::X0); break;
+                        case '-=': $this->g->sub(Register::X0, Register::X2, Register::X0); break;
+                        case '*=': $this->g->mul(Register::X0, Register::X2, Register::X0); break;
+                        case '/=': $this->g->sdiv(Register::X0, Register::X2, Register::X0); break;
+                    }
+                }
             }
 
-            $this->g->str(Register::X0, Register::X1);                  // almacenar valor en la dirección de la variable
+            $this->g->str($rhsRegister, Register::X1);                  // almacenar valor
+            $varObject->type = $lastValue->type;                        // actualizar tipo
 
-            $varObject->type = $lastValue->type;                        // actualizar tipo de la variable
-
-            // en el lenguaje se define que una asignación retorna un valor
-            $this->g->push(Register::X0);
+            // Retornar valor de asignación a la pila
+            $this->g->push($rhsRegister);
             $this->g->pushObject($this->g->cloneObject($lastValue));
+        } 
+        elseif ($lhsContext instanceof CalleeContext) {
+            $callsContext = $lhsContext->call();
+            $callsContext = is_array($callsContext) ? $callsContext : [$callsContext];
+            
+            $isArrayAccess = true;
+            foreach ($callsContext as $call) {
+                if (!($call instanceof ArrayAccessContext)) {
+                    $isArrayAccess = false; break;
+                }
+            }
+
+            if ($isArrayAccess) {
+                $arrayName = $lhsContext->expr()->getText();
+                $this->g->Comment("Assign to array element: {$arrayName}");
+
+                $this->g->push($rhsRegister);
+                
+                $this->callerAddressAdjustmentBytes += 16;
+
+                [$baseOffset, $baseObject] = $this->g->getObject($arrayName);
+                $dimensions = $baseObject->dimensions;
+
+                $this->g->mov(Register::X2, 0); // Acumulador del índice
+
+                foreach ($callsContext as $i => $call) {
+                    /** @var ArrayAccessContext $call */
+                    $this->visit($call->expr());
+                    $this->g->popObject(Register::X3); // Extrae el índice evaluado
+
+                    if ($dimensions !== null && count($dimensions) > 1 && $i < count($dimensions) - 1) {
+                        $stride = $this->rowMajorStride($dimensions, $i);
+                        $this->g->mov(Register::X4, $stride);
+                        $this->g->mul(Register::X3, Register::X3, Register::X4);
+                    }
+                    $this->g->add(Register::X2, Register::X2, Register::X3);
+                }
+
+                if ($this->insideFunction !== "") {
+                    $this->getFunctionValueAddress($baseObject, Register::X1);
+                } else {
+                    $this->getCallerValueAddressFromOffset($baseOffset, Register::X1);
+                }
+
+                $this->g->mov(Register::X4, 16);
+                $this->g->mul(Register::X2, Register::X2, Register::X4);
+                
+                $this->g->sub(Register::X1, Register::X1, Register::X2);
+
+                $this->g->pop($rhsRegister);
+                
+                $this->callerAddressAdjustmentBytes -= 16;
+
+                if ($asgnOp !== '=') {
+                    $lhsRegister = ($baseObject->type === StackObject::TYPE_FLOAT) ? Register::S1 : Register::X2;
+                    $this->g->ldr($lhsRegister, Register::X1);
+                    
+                    if ($baseObject->type === StackObject::TYPE_FLOAT) {
+                        switch ($asgnOp) {
+                            case '+=': $this->g->fadd(Register::S0, Register::S1, Register::S0); break;
+                            case '-=': $this->g->fsub(Register::S0, Register::S1, Register::S0); break;
+                            case '*=': $this->g->fmul(Register::S0, Register::S1, Register::S0); break;
+                            case '/=': $this->g->fdiv(Register::S0, Register::S1, Register::S0); break;
+                        }
+                    } else {
+                        switch ($asgnOp) {
+                            case '+=': $this->g->add(Register::X0, Register::X2, Register::X0); break;
+                            case '-=': $this->g->sub(Register::X0, Register::X2, Register::X0); break;
+                            case '*=': $this->g->mul(Register::X0, Register::X2, Register::X0); break;
+                            case '/=': $this->g->sdiv(Register::X0, Register::X2, Register::X0); break;
+                        }
+                    }
+                }
+
+                $this->g->str($rhsRegister, Register::X1);
+
+                $this->g->push($rhsRegister);
+                $this->g->pushObject($this->g->cloneObject($lastValue));
+            }
         }
+        
         $this->g->endInstruction();        
         return;
     }
@@ -660,34 +827,35 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
 
         if($this->insideFunction !== "")
         {
-            $physicalOffset = $varObject->offset;
-
-            $this->g->mov(Register::X1, $physicalOffset * 16);
-            $this->g->sub(Register::X1, Register::FP, Register::X1);
-
-            $register = $varObject->type === StackObject::TYPE_FLOAT ? Register::S0 : Register::X0;
-
-            $this->g->ldr($register, Register::X1);
-            $this->g->push($register);
+            $this->getFunctionValueAddress($varObject, Register::X1);
         }
         else
         {
-            $this->g->mov(Register::X1, $dynamicOffset);
-            $this->g->add(Register::X1, Register::SP, Register::X1);
-            
-            $register = $varObject->type === StackObject::TYPE_FLOAT ? Register::S0 : Register::X0;
-            
-            $this->g->ldr($register, Register::X1);
-            $this->g->push($register);
+            $this->getCallerValueAddressFromOffset($dynamicOffset, Register::X1);
         }
 
-        $newObject = $this->g->cloneObject($varObject);
-        $newObject->id = null;
-        $newObject->depth = $this->g->currentDepth();
-        
-        $this->g->pushObject($newObject);
+        if ($varObject->type === StackObject::TYPE_ARRAY) {
+            $this->g->push(Register::X1);
+            
+            $newObject = $this->g->cloneObject($varObject);
+            $newObject->id = null;
+            $newObject->depth = $this->g->currentDepth();
+            $newObject->isReference = true; 
+            
+            $this->g->pushObject($newObject);
+        } 
+        else {
+            $register = $varObject->type === StackObject::TYPE_FLOAT ? Register::S0 : Register::X0;
+            $this->g->ldr($register, Register::X1);
+            $this->g->push($register);
+
+            $newObject = $this->g->cloneObject($varObject);
+            $newObject->id = null;
+            $newObject->depth = $this->g->currentDepth();
+            $this->g->pushObject($newObject);
+        }
+
         $this->g->endInstruction();
-        
         return;
     }
 
@@ -714,6 +882,36 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
     public function visitValArg(ValArgContext $context): void
     {
         $this->visit($context->expr());
+        return;
+    }
+
+    public function visitRefArg(RefArgContext $context): void
+    {
+        $expr = $context->expr();
+        if (!($expr instanceof IdContext)) {
+            throw new Exception("Reference arguments must be identifiers");
+        }
+
+        $varName = $expr->getText();
+        [$dynamicOffset, $varObject] = $this->g->getObject($varName);
+
+        if ($this->insideFunction !== "") {
+            if ($varObject->isReference) {
+                // Reenviar referencia: el slot del parámetro guarda un puntero al dato real.
+                $this->getFunctionValueAddress($varObject, Register::X0);
+            } else {
+                $this->getFunctionSlotAddress($varObject, Register::X0);
+            }
+        } else {
+            $this->getCallerValueAddressFromOffset($dynamicOffset, Register::X0);
+        }
+
+        $this->g->push(Register::X0);
+
+        $argObject = $this->g->cloneObject($varObject);
+        $argObject->id = null;
+        $argObject->depth = $this->g->currentDepth();
+        $this->g->pushObject($argObject);
         return;
     }
 
@@ -788,14 +986,10 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
         [$offset, $varObject] = $this->g->getObject($varName);
 
         if ($this->insideFunction !== "") {
-            $this->g->mov(Register::X1, $offset * 16);
-            $this->g->sub(Register::X1, Register::FP, Register::X1);
-            $this->g->str(Register::X0, Register::X1);
-            return;
+            $this->getFunctionValueAddress($varObject, Register::X1);
+        } else {
+            $this->getCallerValueAddressFromOffset($offset, Register::X1);
         }
-
-        $this->g->mov(Register::X1, $offset);
-        $this->g->add(Register::X1, Register::SP, Register::X1);    // calcular dirección de la variable
 
         // mover a x2 el valor actual de la variable para operaciones compuestas
         $this->g->ldr(Register::X2, Register::X1);
@@ -804,8 +998,45 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
 
         // en el lenguaje se define que una asignación retorna un valor
         $this->g->push(Register::X0);
-        $this->g->pushObject($this->g->cloneObject($varObject));    
+        
+        $resultObject = $this->g->cloneObject($varObject);
+        $resultObject->depth = $this->g->currentDepth();
+        $resultObject->id = null;
+        
+        $this->g->pushObject($resultObject);  
     }
+
+    public function visitPostDec(PostDecContext $context): void
+    {
+        $varName = $context->expr()->getText();
+
+        $this->g->Comment("Assign to variable: {$varName}");
+
+        $this->g->mov(Register::X0, 1); // valor a decrementar
+
+        [$offset, $varObject] = $this->g->getObject($varName);
+
+        if ($this->insideFunction !== "") {
+            $this->getFunctionValueAddress($varObject, Register::X1);
+        } else {
+            $this->getCallerValueAddressFromOffset($offset, Register::X1);
+        }
+
+        // mover a x2 el valor actual de la variable para operaciones compuestas
+        $this->g->ldr(Register::X2, Register::X1);
+        $this->g->sub(Register::X0, Register::X2, Register::X0);    // realizar decremento
+        $this->g->str(Register::X0, Register::X1);                  // almacenar valor en la dirección de la variable
+
+        // en el lenguaje se define que una asignación retorna un valor
+        $this->g->push(Register::X0);
+        
+        $resultObject = $this->g->cloneObject($varObject);
+        $resultObject->depth = $this->g->currentDepth();
+        $resultObject->id = null;
+        
+        $this->g->pushObject($resultObject);  
+    }
+
 
     public function visitIfStmt(IfStmtContext $ctx): void
     {
@@ -1008,13 +1239,22 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
         $this->breakLabel = $endLabel;
 
         $this->g->Comment("Visiting for init");
-        $this->visit($context->forInit());      // Visit init statement
-        $this->g->setLabel($startLabel);        // Set the start label
+        $forInit = $context->forInit();
+        if ($forInit !== null) {
+            $stackBeforeInit = $this->g->stackSize();
+            $this->visit($forInit); 
+            // Si la inicialización es una expresión (ej. i = 0) y dejó basura, la sacamos.
+            if ($forInit->expr() !== null && $this->g->stackSize() > $stackBeforeInit) {
+                $this->g->popObject(Register::X0);
+            }
+        }
         
-        $this->visit($context->expr(0));        // Visit condition 
-        $this->g->popObject(Register::X0);      // Pop condition value
+        $this->g->setLabel($startLabel);        
+        
+        $this->visit($context->expr(0));      
+        $this->g->popObject(Register::X0);      
 
-        $this->g->cbz(Register::X0, $endLabel); // If condition is false, jump to end
+        $this->g->cbz(Register::X0, $endLabel); 
         
         $this->g->Comment("Visiting for block");
         $this->g->newScope();
@@ -1029,33 +1269,37 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
             $this->g->add(Register::SP, Register::SP, Register::X0);
         }
 
-        $this->g->setLabel($incrementLabel);    // Set the increment label
+        $this->g->setLabel($incrementLabel);   
         $this->g->Comment("Visiting for increment");
-        $this->visit($context->expr(1));        // Visit increment statement
+        
+        // FIX: Evitar el Stack Leak del incremento
+        $stackBeforeInc = $this->g->stackSize();
+        $this->visit($context->expr(1));        
 
-        $this->g->b($startLabel);               // Jump to start
-        $this->g->setLabel($endLabel);          // Set the end label
+        if ($this->g->stackSize() > $stackBeforeInc) {
+            $this->g->popObject(Register::X0);
+        }
+
+        $this->g->b($startLabel);               
+        $this->g->setLabel($endLabel);          
 
         $this->continueLabel = $previousContinueLabel;
         $this->breakLabel = $previousBreakLabel;
 
-        // salir del entorno
         $bytesToRemove = $this->g->endScope();
         
         if ($bytesToRemove > 0) {
             $this->g->mov(Register::X0, $bytesToRemove);
-            $this->g->add(Register::SP, Register::SP, Register::X0); // limpiar stack al salir del scope
+            $this->g->add(Register::SP, Register::SP, Register::X0);
         }
 
         $this->g->endInstruction();
-
         return;
     }
 
     public function visitFuncDcl(FuncDclContext $context): void
     {
-
-        $baseOffset = 2;
+        $baseOffset = 2; // FP (Frame Pointer) y LR (Link Register)
         $paramsOffset = 0;
 
         $params = [];
@@ -1073,43 +1317,52 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
 
         $frame = $frameVisitor->frame;
         $localOffset = $frameVisitor->localOffset;
-        $returnOffset = $frameVisitor->baseOffset;
 
-        $totalFrameSize = $baseOffset + $paramsOffset + $localOffset + $returnOffset;
-
-        $funcName = $context->ID()?->getText() ?? "";
-
-        $funcType = StackObject::TYPE_VOID;
+        $returnTypes = [];
         if ($context->returnTypeList() !== null) {
-            $typeNode = $context->returnTypeList()->type();
-            $typeText = is_array($typeNode)
-                ? (($typeNode[0] ?? null)?->getText() ?? '')
-                : ($typeNode?->getText() ?? '');
+            $typeNodes = $context->returnTypeList()->type();
+            $typeNodes = is_array($typeNodes) ? $typeNodes : [$typeNodes];
 
-            if ($typeText === 'float') {
-                $funcType = StackObject::TYPE_FLOAT;
-            } else if ($typeText === 'int') {
-                $funcType = StackObject::TYPE_INT;
-            } else if ($typeText === 'string') {
-                $funcType = StackObject::TYPE_STRING;
-            } else if ($typeText === 'bool') {
-                $funcType = StackObject::TYPE_BOOL;
-            } else if ($typeText === 'rune') {
-                $funcType = StackObject::TYPE_RUNE;
-            } else if (str_contains($typeText, '[')) {
-                $funcType = StackObject::TYPE_ARRAY;
+            foreach ($typeNodes as $typeNode) {
+                $typeText = $typeNode->getText();
+                if ($typeText === 'float') {
+                    $returnTypes[] = StackObject::TYPE_FLOAT;
+                } else if ($typeText === 'int') {
+                    $returnTypes[] = StackObject::TYPE_INT;
+                } else if ($typeText === 'string') {
+                    $returnTypes[] = StackObject::TYPE_STRING;
+                } else if ($typeText === 'bool') {
+                    $returnTypes[] = StackObject::TYPE_BOOL;
+                } else if ($typeText === 'rune') {
+                    $returnTypes[] = StackObject::TYPE_RUNE;
+                } else if (str_contains($typeText, '[')) {
+                    $returnTypes[] = StackObject::TYPE_ARRAY;
+                }
             }
         }
+        $numReturns = count($returnTypes);
 
-        $this->declaredFunctions[$funcName] = new FunctionMetadata($totalFrameSize, $funcType);
+        // Frame Size = Control(2) + Parámetros + Locales + Retornos
+        $totalFrameSize = $baseOffset + $paramsOffset + $localOffset + $numReturns;
+
+        $funcName = $context->ID()?->getText() ?? "";
+        
+        $this->declaredFunctions[$funcName] = new FunctionMetadata($totalFrameSize, $returnTypes, []);
 
         $prevInstrucions = $this->g->getInstructions();
         $this->g->setInstructions([]);
 
         $paramCounter = 0;
+        $paramByReference = [];
         foreach ($params as $param) {
-            if ($param instanceof ValueParamContext) {
-                $paramTypeText = $param->type()?->getText() ?? '';
+            $paramCounter = 0;
+            $paramByReference = [];
+            
+            foreach ($params as $param) {
+                // Extraer dimensiones si es un arreglo
+                $dimensions = null;
+                $paramTypeCtx = $param->type();
+                $paramTypeText = $paramTypeCtx?->getText() ?? '';
                 $paramType = StackObject::TYPE_INT;
 
                 if ($paramTypeText === 'float') {
@@ -1122,21 +1375,43 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
                     $paramType = StackObject::TYPE_RUNE;
                 } else if (str_contains($paramTypeText, '[')) {
                     $paramType = StackObject::TYPE_ARRAY;
+                    if ($paramTypeCtx instanceof ArrayTypeAltContext) {
+                        $dimensions = $this->extractArrayDimensions($paramTypeCtx);
+                    }
                 }
 
-                $this->g->pushObject(new StackObject(
+                $isReference = ($param instanceof RefParamContext) || ($paramType === StackObject::TYPE_ARRAY);
+                $paramByReference[] = $isReference;
+
+                // Construir el objeto final consolidado
+                $newParamObj = new StackObject(
                     $paramType,
                     16,
                     $this->g->currentDepth(),
                     $param->ID()?->getText() ?? null,
-                    offset: $baseOffset + $paramCounter
-                ));
+                    $dimensions,
+                    offset: $baseOffset + $paramCounter,
+                    isReference: $isReference
+                );
+
+                if ($paramType === StackObject::TYPE_ARRAY) {
+                    $primitiveStr = $this->getPrimitiveTypeName($paramTypeCtx);
+                    $newParamObj->innerType = $primitiveStr !== null ? match ($primitiveStr) {
+                        'int' => StackObject::TYPE_INT,
+                        'float' => StackObject::TYPE_FLOAT,
+                        'bool' => StackObject::TYPE_BOOL,
+                        'string' => StackObject::TYPE_STRING,
+                        'rune' => StackObject::TYPE_RUNE,
+                        default => StackObject::TYPE_UNDEFINED,
+                    } : StackObject::TYPE_UNDEFINED;
+                }
+
+                $this->g->pushObject($newParamObj);
                 $paramCounter++;
             }
-            else {
-
-            }
         }
+
+        $this->declaredFunctions[$funcName]->ParamByReference = $paramByReference;
 
         foreach ($frame as $element) {
             $this->g->pushObject(new StackObject(
@@ -1187,6 +1462,7 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
         $this->g->Comment("Return statement");
         if ($context->expList() === null) {
             $this->g->b($this->returnLabel);
+            $this->g->endInstruction();
             return;
         }
 
@@ -1194,25 +1470,41 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
             throw new Exception("Return statement outside of function");
         }
 
-        if (count($context->expList()->expr()) === 1) {
-            $this->visit($context->expList()->expr(0));
-            $this->g->popObject(Register::X0); // valor de retorno
+        $exprs = $context->expList()->expr();
+        $exprs = is_array($exprs) ? $exprs : [$exprs];
+        $numReturns = count($exprs);
 
-            $frameSize = $this->declaredFunctions[$this->insideFunction]->FrameSize;
-            $returnOffset = $frameSize - 1;
-
-            $this->g->mov(Register::X1, $returnOffset * 16);
-            $this->g->sub(Register::X1, Register::FP, Register::X1); // calcular dirección de retorno
-            $this->g->str(Register::X0, Register::X1);
-            $this->g->b($this->returnLabel);
-
-            $this->g->endInstruction();
-            return;
+        // 1. Evaluar todas las expresiones de izquierda a derecha (hacen push a la pila)
+        foreach ($exprs as $expr) {
+            $this->visit($expr);
         }
-        // múltiples retornos
-        else{
 
+        $funcMeta = $this->declaredFunctions[$this->insideFunction];
+        $frameSize = $funcMeta->FrameSize;
+        
+        // Las ranuras de retorno están al final del frame. 
+        $baseReturnOffset = $frameSize - $numReturns;
+
+        // 2. Extraer de la pila (en orden inverso) y guardar en el Frame Pointer
+        for ($i = $numReturns - 1; $i >= 0; $i--) {
+            $type = $funcMeta->ReturnTypes[$i];
+            
+            // Elegir registro basado en tipo de dato
+            $reg = ($type === StackObject::TYPE_FLOAT) ? Register::S0 : Register::X0;
+            $this->g->popObject($reg); 
+
+            // Calcular dirección de memoria: FP - (offset * 16)
+            $offset = $baseReturnOffset + $i;
+            $this->g->mov(Register::X1, $offset * 16);
+            $this->g->sub(Register::X1, Register::FP, Register::X1);
+            
+            // Guardar el valor en el frame de la función
+            $this->g->str($reg, Register::X1);
         }
+
+        $this->g->b($this->returnLabel);
+        $this->g->endInstruction();
+        return;
     }
 
     public function visitCallee(CalleeContext $context): void
@@ -1235,12 +1527,98 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
             /** @var FuncCallContext $callContext */
             $callContext = $callsContext[0];
 
+            if ($funcName === 'typeOf') {
+                $arg = $callContext->argList()->arg(0);
+                $this->visit($arg); // Evaluamos el argumento
+                
+                // Sacamos el valor evaluado de la pila física y virtual
+                $obj = $this->g->popObject(Register::X0); 
+                
+                $typeName = $obj->type;
+                $label = "type_{$typeName}_str"; 
+                
+                // Inyectamos el símbolo en el ensamblador
+                $this->g->useFunction('typeOf');
+                $this->g->useFunction('print_string');
+                
+                $this->g->Comment("Built-in: typeOf");
+                
+                $this->g->adr(Register::X0, $label); // X0 = puntero al texto "int"
+                $this->g->push(Register::X0);        // Lo guardamos en el stack físico
+                
+                // Lo registramos en el stack virtual como un String
+                $this->g->pushObject($this->g->stringObject());
+                
+                return;
+            }
+
+            // 2. len() - Mixto (Tiempo de Compilación para Arrays, Runtime para Strings)
+            if ($funcName === 'len') {
+                $arg = $callContext->argList()->arg(0);
+                $this->visit($arg);
+                $obj = $this->g->popObject(Register::X0);
+                
+                $this->g->Comment("Built-in: len()");
+                
+                if ($obj->type === StackObject::TYPE_ARRAY) {
+                    // Resolución estática (Tiempo de Compilación)
+                    $elements = $obj->length / 16;
+                    $this->g->mov(Register::X0, $elements);
+                } else if ($obj->type === StackObject::TYPE_STRING) {
+                    // Llamada a la rutina ensamblador (Tiempo de Ejecución)
+                    $this->g->useFunction('string_len');
+                    //$this->g->
+                    $this->g->bl('string_len');
+                } else {
+                    throw new \Exception("len() is not supported for type: {$obj->type}");
+                }
+                
+                // Ambas ramas dejan el resultado en X0. Lo guardamos en el stack.
+                $this->g->push(Register::X0);
+                $this->g->pushObject($this->g->intObject());
+                return;
+            }
+
+            // 3. substr() - Runtime completo
+            if ($funcName === 'substr') {
+                $args = $callContext->argList()->arg();
+                
+                // Evaluamos los argumentos (se apilan de izquierda a derecha)
+                $this->visit($args[0]); // String
+                $this->visit($args[1]); // Start
+                $this->visit($args[2]); // Length
+                
+                $this->g->Comment("Built-in: substr()");
+                
+                // Extraemos en orden inverso (LIFO)
+                $this->g->popObject(Register::X2); // Length
+                $this->g->popObject(Register::X1); // Start
+                $this->g->popObject(Register::X0); // Puntero al string
+
+                $this->g->useFunction('substr');
+                $this->g->bl('substr');
+                
+                $this->g->push(Register::X0); // El puntero del nuevo string en X0
+                $this->g->pushObject($this->g->stringObject());
+                return;
+            }
+
+            // 4. now() - Runtime completo sin parámetros
+            if ($funcName === 'now') {
+                $this->g->Comment("Built-in: now()");
+                $this->g->useFunction('now');
+                // Asegurarnos de que dependencias gráficas de now() estén inyectadas
+                $this->g->useFunction('print_integer'); 
+                
+                $this->g->bl('now');
+                return; // Imprime directo, no retorna
+            }
+
             // si no existe la función en el mapa de funciones declaradas
             if (!isset($this->declaredFunctions[$funcName])) {
                 throw new Exception("Function {$funcName} not declared");
             }
 
-            // TODO: Embeded functions call
 
             $postFuncCallLabel = $this->g->getLabel();
 
@@ -1249,17 +1627,40 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
             $this->g->mov(Register::X0, $baseOffset * $stackElementSize);
             $this->g->sub(Register::SP, Register::SP, Register::X0);
 
-            $argCount = 0;
+            $argModes = $this->declaredFunctions[$funcName]->ParamByReference;
+            $args = [];
             if ($callContext->argList() !== null) {
-                $this->g->Comment("Visiting function parameters");
                 $args = $callContext->argList()->arg();
                 $args = is_array($args) ? $args : [$args];
+            }
 
-                foreach ($args as $param) {
-                    $this->visit($param);
+            $argCount = count($args);
+            if ($argCount !== count($argModes)) {
+                throw new Exception("Function {$funcName} expects " . count($argModes) . " arguments, got {$argCount}");
+            }
+
+            $previousCallerAdjustment = $this->callerAddressAdjustmentBytes;
+            $this->callerAddressAdjustmentBytes = $baseOffset * $stackElementSize;
+
+            try {
+                if ($argCount > 0) {
+                    $this->g->Comment("Visiting function parameters");
+                    foreach ($args as $index => $param) {
+                        $expectsReference = $argModes[$index] ?? false;
+
+                        if ($expectsReference && !($param instanceof RefArgContext)) {
+                            throw new Exception("Parameter " . ($index + 1) . " of {$funcName} must be passed by reference");
+                        }
+
+                        if (!$expectsReference && $param instanceof RefArgContext) {
+                            throw new Exception("Parameter " . ($index + 1) . " of {$funcName} must be passed by value");
+                        }
+
+                        $this->visit($param);
+                    }
                 }
-
-                $argCount = count($args);
+            } finally {
+                $this->callerAddressAdjustmentBytes = $previousCallerAdjustment;
             }
 
             $offsetToOldFP = $argCount * $stackElementSize;       // Offset 1 (FP anterior)
@@ -1293,29 +1694,56 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
 
             $this->g->Comment("Calling function: " . $funcName);
             $this->g->bl($funcName);
+            
             $this->g->Comment("Function call complete");
             $this->g->setLabel($postFuncCallLabel);
 
-            // obtener el valor de retorno
-            $returnOffset = $frameSize - 1;
-            $this->g->mov(Register::X4, $returnOffset * $stackElementSize);
-            $this->g->sub(Register::X4, Register::FP, Register::X4);
-            $this->g->ldr(Register::X4, Register::X4);
+            $funcMeta = $this->declaredFunctions[$funcName];
+            $frameSize = $funcMeta->FrameSize;
+            $returnTypes = $funcMeta->ReturnTypes;
+            $numReturns = count($returnTypes);
 
-            // 4. Regresar el FP al contexto de ejecución anterior
+            if ($numReturns > 8) {
+                throw new Exception("Hardware constraint: Maximum of 8 return values supported via registers.");
+            }
+
+            $baseReturnOffset = $frameSize - $numReturns;
+
+            // 1. Cargar retornos a registros temporales (X4-X11 / S4-S11) ANTES de destruir el frame
+            for ($i = 0; $i < $numReturns; $i++) {
+                $type = $returnTypes[$i];
+                $regNum = 4 + $i; // Buffer seguro en ARM64
+                $targetReg = ($type === StackObject::TYPE_FLOAT) ? "s{$regNum}" : "x{$regNum}";
+                
+                $offset = $baseReturnOffset + $i;
+                $this->g->mov(Register::X3, $offset * $stackElementSize);
+                $this->g->sub(Register::X3, Register::FP, Register::X3);
+                $this->g->ldr($targetReg, Register::X3);
+            }
+
+            // 2. Regresar el FP al contexto de ejecución anterior
             $this->g->mov(Register::X1, $stackElementSize);
             $this->g->sub(Register::X1, Register::FP, Register::X1);
             $this->g->ldr(Register::FP, Register::X1);
 
-            // 5. Regresar el SP al contexto de ejecución anterior
+            // 3. Regresar el SP al contexto de ejecución anterior
             $this->g->mov(Register::X0, $stackElementSize * $frameSize);
             $this->g->add(Register::SP, Register::SP, Register::X0);
 
-            // 6. Regresar el valor de retorno, si no es void
-            if ($this->declaredFunctions[$funcName]->ReturnType !== StackObject::TYPE_VOID) {
-                $this->g->push(Register::X4);
+            // Limpiar los argumentos del stack virtual del compilador
+            for ($i = 0; $i < $argCount; $i++) {
+                $this->g->popVirtualObject();
+            }
+
+            // 4. Volcar los valores de los registros a la pila (virtual y física) de izquierda a derecha
+            for ($i = 0; $i < $numReturns; $i++) {
+                $type = $returnTypes[$i];
+                $regNum = 4 + $i;
+                $targetReg = ($type === StackObject::TYPE_FLOAT) ? "s{$regNum}" : "x{$regNum}";
+                
+                $this->g->push($targetReg);
                 $this->g->pushObject(new StackObject(
-                    $this->declaredFunctions[$funcName]->ReturnType,
+                    $type,
                     16,
                     $this->g->currentDepth(),
                     null
@@ -1323,7 +1751,6 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
             }
 
             $this->g->Comment("End of function call: " . $funcName);
-
             return;
         }
         
@@ -1367,8 +1794,11 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
         }
 
         // x1 = dirección base del arreglo en memoria.
-        $this->g->mov(Register::X1, $baseOffset);
-        $this->g->add(Register::X1, Register::SP, Register::X1);
+        if ($this->insideFunction !== "") {
+            $this->getFunctionValueAddress($baseObject, Register::X1);
+        } else {
+            $this->getCallerValueAddressFromOffset($baseOffset, Register::X1);
+        }
 
         // Convierte índice lineal a desplazamiento en bytes (16 por elemento).
         $this->g->mov(Register::X4, 16);
@@ -1378,7 +1808,7 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
         $this->g->sub(Register::X1, Register::X1, Register::X2);
 
         // Selecciona registro según tipo del elemento.
-        $targetRegister = $baseObject->type === StackObject::TYPE_FLOAT ? Register::S0 : Register::X0;
+        $targetRegister = $baseObject->innerType === StackObject::TYPE_FLOAT ? Register::S0 : Register::X0;
 
         // Carga el elemento desde memoria.
         $this->g->ldr($targetRegister, Register::X1);
@@ -1389,14 +1819,11 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
         // Clona metadata para el valor resultante.
         $resultObject = $this->g->cloneObject($baseObject);
 
-        // Ya no representa una variable con id.
         $resultObject->id = null;
-
-        // Marca profundidad actual.
         $resultObject->depth = $this->g->currentDepth();
-
-        // El resultado es un elemento, no un arreglo completo.
         $resultObject->dimensions = null;
+
+        $resultObject->type = $baseObject->innerType; 
 
         // Registra el resultado en el stack virtual.
         $this->g->pushObject($resultObject);
