@@ -199,6 +199,16 @@ interface GolampiVisitor extends ParseTreeVisitor
 	public function visitInfiniteForStmt(Context\InfiniteForStmtContext $context);
 
 	/**
+	 * Visit a parse tree produced by the `RangeForStmt` labeled alternative
+	 * in {@see GolampiParser::stmt()}.
+	 *
+	 * @param Context\RangeForStmtContext $context The parse tree.
+	 *
+	 * @return mixed The visitor result.
+	 */
+	public function visitRangeForStmt(Context\RangeForStmtContext $context);
+
+	/**
 	 * Visit a parse tree produced by the `ContinueStmt` labeled alternative
 	 * in {@see GolampiParser::stmt()}.
 	 *

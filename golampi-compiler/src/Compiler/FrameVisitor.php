@@ -9,6 +9,7 @@ use Context\ShortVarDclContext;
 use Context\ConstDclContext;
 use Context\SwitchStmtContext;
 use Context\InfiniteForStmtContext;
+use Context\RangeForStmtContext;
 
 class FrameElement
 {
@@ -129,6 +130,20 @@ class FrameVisitor extends GolampiBaseVisitor
 		}
 
 		foreach ($context->inst() as $inst) {
+			$this->visit($inst);
+		}
+
+		return null;
+	}
+
+	public function visitRangeForStmt(RangeForStmtContext $context): null
+	{
+		$iterador = $context->ID()->getText();
+		$this->frame[] = new FrameElement($iterador, $this->baseOffset + $this->localOffset);
+
+		$this->localOffset += 1;
+
+		foreach($context->inst() as $inst) {
 			$this->visit($inst);
 		}
 

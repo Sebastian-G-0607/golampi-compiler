@@ -33,6 +33,7 @@ stmt            : 'fmt' '.' 'Println' '(' argList ')'                   # Printl
                 | 'for' (forInit) ';' expr ';' expr  '{' inst* '}'      # ForStmt
                 | 'for' expr '{' inst* '}'                              # WhileStmt
                 | 'for' '{' inst* '}'                                   # InfiniteForStmt
+                | 'for' ID 'in' expr '..' expr '{' inst* '}'            # RangeForStmt
                 | 'continue'    					# ContinueStmt
                 | 'break'    						# BreakStmt
                 | 'return' expList?    		                        # ReturnStmt

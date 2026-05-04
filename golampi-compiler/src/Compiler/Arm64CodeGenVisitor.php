@@ -51,6 +51,7 @@ use Context\ValueParamContext;
 use Context\RefParamContext;
 use Context\PostIncContext;
 use Context\PostDecContext;
+use Context\RangeForStmtContext;
 
 class FunctionMetadata
 {
@@ -1289,6 +1290,110 @@ class Arm64CodeGenVisitor extends GolampiBaseVisitor
         $bytesToRemove = $this->g->endScope();
         
         if ($bytesToRemove > 0) {
+            $this->g->mov(Register::X0, $bytesToRemove);
+            $this->g->add(Register::SP, Register::SP, Register::X0);
+        }
+
+        $this->g->endInstruction();
+        return;
+    }
+
+    public function visitRangeForStmt(RangeForStmtContext $context): void
+    {
+        $this->g->newScope();
+
+        $this->g->Comment("Range For loop");
+
+        $varName = $context->ID()->getText();
+        $startLabel = $this->g->getLabel();
+        $endLabel = $this->g->getLabel();
+        $incrementLabel = $this->g->getLabel();
+
+        $previousContinueLabel = $this->continueLabel;
+        $previousBreakLabel = $this->breakLabel;
+
+        $this->continueLabel = $incrementLabel;
+        $this->breakLabel = $endLabel;
+
+        // inicializar la variable del rango
+        $this->g->Comment("Inicializar variable de rango");
+        $this->visit($context->expr(0));
+
+        if ($this->insideFunction !== "") {
+            [$_, $localObject] = $this->g->getObject($varName);
+            $valueObject = $this->g->popObject(Register::X0);
+
+            $this->g->mov(Register::X1, $localObject->offset * 16);
+            $this->g->sub(Register::X1, Register::FP, Register::X1);
+            $this->g->str(Register::X0, Register::X1);
+
+            $localObject->type = $valueObject->type;
+        }
+        else
+        {
+            $this->g->tagObject($varName);
+        }
+
+        // comprobar condicion
+        $this->g->setLabel($startLabel);
+        $this->g->Comment("Condición de rango");
+
+        $this->visit($context->expr(1));
+        $this->g->popObject(Register::X1);
+
+        [$offset, $varObject] = $this->g->getObject($varName);
+
+        if ($this->insideFunction !== "") {
+            $this->getFunctionValueAddress($varObject, Register::X2);
+        } else {
+            $this->getCallerValueAddressFromOffset($offset, Register::X2);
+        }
+
+        $this->g->ldr(Register::X0, Register::X2);
+
+        // comparar si la condición se sigue cumpliendo
+        $this->g->cmp(Register::X0, Register::X1);
+        $this->g->bgt($endLabel);
+
+        $this->g->Comment("Visiting range loop block");
+        $this->g->newScope();
+
+        foreach($context->inst() as $inst){
+            $this->visit($inst);
+        }
+
+        // bytes a remover
+        $bytesToRemoveBlock = $this->g->endScope();
+        if ($bytesToRemoveBlock > 0) {
+            $this->g->mov(Register::X0, $bytesToRemoveBlock);
+            $this->g->add(Register::SP, Register::SP, Register::X0);
+        }
+
+        // incremento
+        $this->g->setLabel($incrementLabel);
+        $this->g->Comment("Increment range variable");
+        
+        if ($this->insideFunction !== "") {
+            $this->getFunctionValueAddress($varObject, Register::X1);
+        } else {
+            $this->getCallerValueAddressFromOffset($offset, Register::X1);
+        }
+
+        // se hace el i++ y se vuelve a evaluar la condición
+        $this->g->ldr(Register::X0, Register::X1);
+        $this->g->addi(Register::X0, Register::X0, 1);
+        $this->g->str(Register::X0, Register::X1);
+
+        $this->g->b($startLabel);
+
+        $this->g->setLabel($endLabel);
+
+        $this->continueLabel = $previousContinueLabel;
+        $this->breakLabel = $previousBreakLabel;
+
+        $bytesToRemove = $this->g->endScope();
+        if ($bytesToRemove > 0)
+        {
             $this->g->mov(Register::X0, $bytesToRemove);
             $this->g->add(Register::SP, Register::SP, Register::X0);
         }
