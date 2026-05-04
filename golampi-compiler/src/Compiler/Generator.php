@@ -630,7 +630,7 @@ class ArmGenerator
     {
         $sb = '';
         $sb .= ".data\n";
-        $sb .= "heap: .space 4096\n";
+        $sb .= "heap: .space 16384\n";
         $sb .= "newline: .ascii \"\\n\"\n";
         $sb .= "whitespace: .ascii \" \"\n";
         $sb .= ".text\n";

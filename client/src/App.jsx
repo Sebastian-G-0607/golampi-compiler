@@ -166,6 +166,21 @@ function App() {
     URL.revokeObjectURL(url);
   };
 
+  const handleCopyConsole = async () => {
+    if (!output) {
+      alert('No hay contenido en la consola para copiar');
+      return;
+    }
+
+    const cleanOutput = output.replace(/\n>> Executing\.\.\.\n/g, '').trimStart();
+
+    try {
+      await navigator.clipboard.writeText(cleanOutput);
+    } catch (err) {
+      alert('Error al copiar: ' + err.message);
+    }
+  };
+
   const handleSaveConsole = () => {
     if (!output) {
       alert('No hay contenido en la consola para guardar');
@@ -256,7 +271,15 @@ function App() {
           <div className="resizer" onMouseDown={startResizing}></div>
 
           <div className="terminal-wrapper" style={{ height: `${terminalHeight}%`, minHeight: '100px' }}>
-            <div className="terminal-header">     Terminal Output</div>
+            <div className="terminal-header">
+              <div className="terminal-header-title">     Terminal Output</div>
+              <button className="terminal-copy-btn" onClick={handleCopyConsole} title="Copy Console">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                </svg>
+              </button>
+            </div>
             <div className="terminal-content">
               <pre dangerouslySetInnerHTML={{ __html: colorizeOutput(output) }}></pre>
             </div>
